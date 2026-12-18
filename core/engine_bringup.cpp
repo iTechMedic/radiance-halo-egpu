@@ -1679,7 +1679,11 @@ int Engine::declare() {
         for (const KernelRow& row : reg_->rows())
             if (row.info && reg_->row_runs_on_device(row) && row.chain && !row.chain_fenced)
                 fenced = false;
-        rad_dev_chain_infer(pays ? (fenced ? 2 : 1) : 0);
+        /* Local: also beside an aux device. A cross-card wait is a barrier packet with a
+         * system-scope acquire, which clears the queue's chain state (aql.cpp barrier()), so the
+         * launch after it keeps its barrier bit; RADIANCE_AUX_NOCHAIN turns chaining off there. */
+        const bool aux_off = cfg_.aux_device >= 0 && std::getenv("RADIANCE_AUX_NOCHAIN");
+        rad_dev_chain_infer(pays && !aux_off ? (fenced ? 2 : 1) : 0);
         const bool env_off = aql::chain_env_off();
         const char* blocked = aql::chain_blocked_why();
         const bool on = rad_dev_chain_enabled() != 0 && !env_off && !blocked;
@@ -1688,6 +1692,7 @@ int Engine::declare() {
                                               "speculative drafter")
                           : !pays ? "no drafter whose plugin measured a gain with them decodes "
                                     "speculatively"
+                          : aux_off ? "disabled by RADIANCE_AUX_NOCHAIN beside the aux device"
                           : env_off ? "disabled by RADIANCE_AQL_CHAIN=0"
                           : blocked ? blocked
                                     : "the device backend does not chain";
@@ -2363,6 +2368,7 @@ int declare_ring_windows(KVManager& kv, const Program& prog) {
 }
 
 int Engine::plan() {
+    const Config aux_snap = aux_auto_ ? cfg_ : Config{};
     /* The budget is resolved once, for every rank, before any rank allocates. vram_budget_resolve
      * folds the smallest capacity with the largest program so one split fits every card, and
      * writes it into Config; per-rank resolution would let rank 1 measure a card rank 0 already
@@ -2752,6 +2758,40 @@ int Engine::plan() {
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
         VramBudget vb;
         RAD_TRY(vram_budget_resolve(cfg_, facts, &vb));
+        /* Local (--aux-split auto): this program has no split; the rank's card takes as many routed
+         * experts a layer as the room the cache leaves holds, less a margin for the partner's
+         * activations. Nothing is allocated yet, so bring-up declares and plans again. */
+        if (aux_auto_) {
+            const Program& P = ranks_[0]->program;
+            const int64_t L = P.meta.n_layers;
+            std::set<std::pair<int32_t, int32_t>> units;
+            int64_t bytes = 0, n_exp = 0;
+            for (const WeightInfo& w : P.weights) {
+                const RadWeightGroup& gq = w.decl.group;
+                if (gq.expert < 0 || gq.layer < 0 || gq.layer >= L) continue;
+                units.insert({ gq.layer, gq.expert });
+                bytes += align_up(weight_bytes(w), RAD_ALIGN_UNIT);
+            }
+            if (!units.empty() && L > 0) n_exp = (int64_t)units.size() / L;
+            const int64_t per = units.empty() ? 0 : bytes / (int64_t)units.size() * L;
+            const int64_t margin = (int64_t)512 << 20;
+            const int64_t room = std::max<int64_t>(vb.elastic - vb.kv - margin, 0);
+            int64_t s = per > 0 ? room / per : 0;
+            s = std::min<int64_t>(s, std::max<int64_t>(n_exp - 4, 0)) & ~3LL;
+            cfg_ = aux_snap;
+            cfg_.aux_split = s;
+            aux_auto_ = false;
+            aux_redo_ = true;
+            decide("--aux-split", std::to_string(s),
+                   fmt("auto: %s of VRAM beside the cache (%s) holds %lld of %lld routed experts a "
+                       "layer at %s each across %lld layers", humanb(room).c_str(),
+                       humanb(vb.kv).c_str(), (long long)s, (long long)n_exp,
+                       humanb(per / std::max<int64_t>(L, 1)).c_str(), (long long)L));
+            RAD_INFO("aux split: auto picks %lld routed experts a layer for the rank's card "
+                     "(%s free beside the cache); declaring again with it", (long long)s,
+                     humanb(room).c_str());
+            return RAD_OK;
+        }
         xflex_claimed_ = vb.experts;
         if (!vb.report.empty()) RAD_INFO("%s", vb.report.c_str());
         decide("vram split",
@@ -3330,6 +3370,28 @@ int Engine::start() {
         if (n_tuned > 0)
             RAD_INFO("tune cache (card %d): %d row(s) from %s", devs[0], n_tuned, tune.c_str());
     }
+    if (cfg_.aux_device >= 0) {
+        if (cfg_.aux_kernels.empty()) {
+            RAD_ERR("--aux-device %d needs --aux-kernels (the libraries for that card)", cfg_.aux_device);
+            return RAD_E_INVAL;
+        }
+        if (cfg_.aux_device >= rad_dev_count()) {
+            RAD_ERR("--aux-device %d: only %d device(s) are visible", cfg_.aux_device, rad_dev_count());
+            return RAD_E_DEVICE;
+        }
+        for (int d : devs)
+            if (d == cfg_.aux_device) {
+                RAD_ERR("--aux-device %d is also a rank's device", d);
+                return RAD_E_INVAL;
+            }
+        const int as = rad_tools_load_aux_kernels(cfg_.radiance_home, cfg_.aux_kernels, cfg_.aux_device);
+        if (as < 0) { RAD_ERR("the aux device's kernel libraries did not load (above)"); return as; }
+        RadDeviceProps ap{};
+        (void)rad_dev_props(cfg_.aux_device, &ap);
+        RAD_INFO("aux device: %d (%s), %zu kernel librar%s", cfg_.aux_device, ap.arch,
+                 rad_aux_registry().plugins().size(),
+                 rad_aux_registry().plugins().size() == 1 ? "y" : "ies");
+    }
     RAD_TRY(demote_call_delimiters());
     {
         /* The loaded libraries in selection order: as --kernels named them, or every library in
@@ -3418,6 +3480,16 @@ int Engine::start() {
         }
     }
 
+    if (cfg_.aux_device >= 0) {
+        aux_auto_ = cfg_.aux_split < 0;
+        /* This engine's own view of the process aux registry, as reg_ is of the process set: the
+         * aux kernel instances its declares create are recorded there, so the auto redo and the
+         * teardown release exactly those and never another engine's on the same aux card. */
+        aux_reg_ = rad_aux_registry().share();
+        plugins_.aux_registry = aux_reg_.get();
+        plugins_.aux_device = cfg_.aux_device;
+        plugins_.aux_split = aux_auto_ ? 0 : cfg_.aux_split;
+    }
     RAD_TRY(declare());
 
     /* --debug-graph stops here: everything it prints is known after declare, and it must work on
@@ -3486,6 +3558,19 @@ int Engine::start() {
     }
 
     RAD_TRY(plan());
+    if (aux_redo_) {
+        /* Local (--aux-split auto): the first declare's kernels released, its programs dropped,
+         * then declare and plan again at the split plan() picked. */
+        aux_redo_ = false;
+        /* This engine's own instances (its Registry views, Registry::share): the process
+         * registries' would touch other engines' in a fleet, the aux card's included. */
+        reg_->fini_instances();
+        if (aux_reg_) aux_reg_->fini_instances();
+        for (auto& r : ranks_) r->program = Program{};
+        plugins_.aux_split = cfg_.aux_split;
+        RAD_TRY(declare());
+        RAD_TRY(plan());
+    }
     bringup.unlock();
     RAD_TRY(load_weights());
     RAD_TRY(configure_kv());

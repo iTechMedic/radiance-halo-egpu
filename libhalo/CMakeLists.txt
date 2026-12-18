@@ -144,7 +144,13 @@ endforeach()
 # host C++ that includes neither halo.h nor hip_runtime.h, so these tables compile and can be
 # inspected without ROCm.
 set(HALO_DECLARATION halo_rows.cpp halo_layout.cpp halo_fp8_layout.cpp halo_iqr_layout.cpp
-                     halo_shapes.cpp halo_fuse.cpp)
+                     halo_shapes.cpp halo_fuse.cpp halo_hsimd.cpp)
+# Fork: the IQR relayouts' hot loops, once per CPU level (halo_hsimd.h, from libr4d's r4d_hsimd.h);
+# kernelcommon/rad_iqr_layout.h calls them with RAD_IQR_USE_HSIMD_PAR 1 (halo_iqr_layout.cpp).
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
+rad_simd_level_objects(halo_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/halo_hsimd_kernels.cpp HALO_HSIMD_OBJS
+                       DEFINE HALO_HSIMD_LEVEL INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
+list(APPEND HALO_DECLARATION ${HALO_HSIMD_OBJS})
 
 rad_add_plugin(libhalo kernels
   SOURCES     ${HALO_DECLARATION}

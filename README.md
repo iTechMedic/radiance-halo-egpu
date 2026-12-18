@@ -1,6 +1,17 @@
 # radiance
 
 > **This fork** adds NemoChonk-Nano-95B-A7B-Preview (`mistrallarge5`): see [`docs/NEMOCHONK.md`](docs/NEMOCHONK.md) for serving and TP1/TP2/TP4 benchmarks.
+>
+> **This is a fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) for one
+> setup: a Strix Halo machine (Radeon 8060S iGPU, `gfx1151`, 128 GB unified memory) with an
+> external Radeon AI PRO R9700 (`gfx1201`). It adds an **aux device**, a second card of another
+> architecture beside the model's card. Qwen3.8-Flash-Next's routed experts are split between the
+> R9700 and the iGPU, so the 113 GiB model runs fully resident at about 4.9K t/s prefill and 117 t/s
+> decode. The fork also has hot-first expert placement, a pipelined prefill across both cards,
+> libhalo kernels for IQR-V4 experts with an int8 down GEMM, a startup warm-up, and
+> `api-key-remote-only`. Usage, flags and environment variables are in
+> [`docs/AUX-DEVICE.md`](docs/AUX-DEVICE.md). Upstream is merged in regularly. The rest of this
+> README is upstream's.
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 
@@ -154,6 +165,7 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 
 | Document | Contents |
 |---|---|
+| [`docs/AUX-DEVICE.md`](docs/AUX-DEVICE.md) | fork-only: an aux card of another architecture (R9700 + 8060S), its flags and environment variables |
 | [`docs/GUIDE.md`](docs/GUIDE.md) | Configuration keys, memory/TP/context/speculation tuning, HTTP & WS API reference, operations |
 | [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
 | [`docs/DOCKER.md`](docs/DOCKER.md) | Docker image, compose files, `docker run` flags, custom builds |

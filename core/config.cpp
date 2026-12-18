@@ -652,6 +652,18 @@ const std::vector<ConfigOpt>& config_opts() {
                 "the kernel libraries to use, separated by ',' or ':', first wins; unnamed ones are not loaded. Default: every library found",
                 [](const char*, const char* v, Config* c, ParseCtx*) { c->kernel_hierarchy = rad_split_kernel_list(v); return true; },
                 [](const Config& c) { return joined_vec(c.kernel_hierarchy, "every library found"); }),
+        /* Local (aux device): docs/AUX-DEVICE.md. */
+        opt_int("--aux-device", "N",
+                "local: a second card (e.g. an iGPU) that runs the plugin's aux ops (routed experts)",
+                &Config::aux_device, 0, 63,
+                [](const Config& c) { return c.aux_device < 0 ? std::string("none") : num_s(c.aux_device); }),
+        opt_custom("--aux-kernels", "LIST",
+                "local: the kernel libraries for --aux-device (e.g. libhalo)",
+                [](const char*, const char* v, Config* c, ParseCtx*) { c->aux_kernels = rad_split_kernel_list(v); return true; },
+                [](const Config& c) { return joined_vec(c.aux_kernels, "none"); }),
+        opt_auto("--aux-split", "N",
+                "local: routed experts per layer on the rank's card beside --aux-device: auto (default, what its VRAM holds) | 0 | N",
+                &Config::aux_split, 0, 4096),
 
         opt_int("--tp", "N", "tensor-parallel ranks", &Config::tp, 1, INT32_MAX),
         opt_bin("--tp-wire", "MODE",
@@ -1352,6 +1364,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "read the API key from the named environment variable; keeps it off the\n"
                 "                                    command line, where every process on the machine can read it",
                 parse_api_key_env, [](const Config& c) { return or_none(c.api_key_env, "not used"); }),
+        opt_flag("--api-key-remote-only",
+                "local: ask the --api-key of other machines only; a loopback socket passes\n"
+                "                                    keyless (unless it carries X-Forwarded-For / Forwarded / X-Real-IP\n"
+                "                                    or a foreign Origin) and meets the loopback-only routes'\n"
+                "                                    local-operator rule; refused with --trusted-proxy",
+                &Config::api_key_remote_only),
         opt_custom("--allow-host", "NAME",
                 "a Host name the keyless loopback-only routes (/diagnostics,\n"
                 "                                    /admin/control-vector, the LoRA and session admin) accept besides\n"
@@ -1908,6 +1926,16 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("%s and --api-key (server.api-key / server.api-key-env) are both set: the "
                 "first opens every keyless loopback-only route to remote clients and only makes "
                 "sense with no API key; remove one of them", g_keyless_remote_flag);
+        return RAD_E_INVAL;
+    }
+
+    /* Local: --api-key-remote-only lets the machine itself in keyless. A trusted proxy is by
+     * definition something relaying other machines' clients, so the two together are a
+     * misunderstanding; refuse rather than guess which one was meant. */
+    if (c->api_key_remote_only && !c->trusted_proxies.empty()) {
+        RAD_ERR("--api-key-remote-only and --trusted-proxy are both set: a trusted proxy relays "
+                "remote clients, which --api-key-remote-only would let through keyless when the "
+                "proxy runs on this machine; remove one of them");
         return RAD_E_INVAL;
     }
 

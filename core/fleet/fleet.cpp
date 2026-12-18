@@ -86,6 +86,7 @@ server::TransportOptions transport_options(const FleetConfig& fc) {
     t.port = c.port;
     t.n_threads = server::idle_workers(c.http_threads);
     t.api_key = c.api_key;
+    t.api_key_remote_only = c.api_key_remote_only;
     t.cors = c.cors;
     t.keyless_remote_access = c.keyless_remote_access;
     t.read_timeout_s = c.http_read_timeout_s;
@@ -732,6 +733,7 @@ private:
         std::string              host, api_key;
         std::vector<std::string> allow_hosts;
         bool                     keyless_remote_access = false;
+        bool                     api_key_remote_only = false;   /* local: --api-key-remote-only */
     };
     struct View {
         std::vector<Group> groups;
@@ -800,7 +802,8 @@ private:
 Fleet::Fleet(FleetConfig fc)
     : fc_(std::move(fc)),
       op_{ fc_.models.front().cfg.host, fc_.models.front().cfg.api_key,
-           fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access },
+           fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access,
+           fc_.models.front().cfg.api_key_remote_only },
       caps_cache_(fc_.capabilities_cache),
       card_headroom_mib_(fc_.card_headroom_mib),
       host_floor_(fc_.host_floor_mib * kMiB),
@@ -3673,6 +3676,7 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
     const Config& a = fc_.models.front().cfg;
     const Config& b = nf.models.front().cfg;
     if (a.host != b.host || a.port != b.port || a.api_key != b.api_key ||
+        a.api_key_remote_only != b.api_key_remote_only ||
         a.http_threads != b.http_threads || a.cors != b.cors || a.allow_hosts != b.allow_hosts ||
         a.keyless_remote_access != b.keyless_remote_access ||
         a.http_read_timeout_s != b.http_read_timeout_s ||
@@ -4222,9 +4226,13 @@ json Fleet::status(bool probe_idle_cards) {
 }
 
 bool Fleet::operator_ok(const server::HttpRequest& q) const {
-    return op_.api_key.empty()
-        ? server::local_operator(q, op_.host, op_.allow_hosts, op_.keyless_remote_access)
-        : (q.authenticated || q.raw_peer.empty());
+    if (op_.api_key.empty())
+        return server::local_operator(q, op_.host, op_.allow_hosts, op_.keyless_remote_access);
+    if (q.authenticated || q.raw_peer.empty()) return true;
+    /* Local (--api-key-remote-only): a keyless loopback caller passed the key gate without the
+     * key, so it is the operator only on the local-operator rule (loopback socket, no foreign
+     * Origin, a Host naming this box). The keyless-remote switch never applies with a key. */
+    return op_.api_key_remote_only && server::local_operator(q, op_.host, op_.allow_hosts, false);
 }
 
 void Fleet::add_routes() {
@@ -4620,6 +4628,24 @@ int Fleet::run() {
             return 2;
         }
         RAD_INFO("fleet: card %d keeps %lld MiB free (memory.card-headroom-mib)", c, (long long)mib);
+    }
+    /* Local (aux device): an engine's aux card is outside the fleet's accounting (its pinned
+     * host pool and arena are the engine's), so no model may be placed on it as a rank. */
+    for (const ModelEntry& a : fc_.models) {
+        if (a.cfg.aux_device < 0) continue;
+        for (const ModelEntry& e : fc_.models)
+            if (std::find(e.cards.begin(), e.cards.end(), a.cfg.aux_device) != e.cards.end()) {
+                RAD_ERR("models.%s: cards lists %d, which is models.%s's aux-device",
+                        e.name.c_str(), a.cfg.aux_device, a.name.c_str());
+                return 2;
+            }
+        if (auto_cards_.size() > 1 &&
+            std::find(auto_cards_.begin(), auto_cards_.end(), a.cfg.aux_device) != auto_cards_.end()) {
+            auto_cards_.erase(std::remove(auto_cards_.begin(), auto_cards_.end(), a.cfg.aux_device),
+                              auto_cards_.end());
+            RAD_INFO("fleet: card %d is models.%s's aux-device; unpinned models are not placed on it",
+                     a.cfg.aux_device, a.name.c_str());
+        }
     }
     for (const ModelEntry& e : fc_.models) {
         for (int c : e.cards)

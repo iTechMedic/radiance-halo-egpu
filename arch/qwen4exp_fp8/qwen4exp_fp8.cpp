@@ -144,6 +144,7 @@ struct Layer {
     QsaIndexer   qsa;        /* full-attention layers only; inert when the checkpoint has none */
     GdnQ       gdn;
     MoeQ       mlp;
+    MoeQ       mlp_r;      /* local (aux device, split): the experts on the rank's card */
     /* The control vector's projection, applied to the wide stream right after this layer's
      * feed-forward write -- where llama.cpp's `build_cvec(res_hc, il)` sits in the `qwen4exp`
      * graph. Inert (no op) when the deployment has no vector or this layer is outside its range
@@ -224,6 +225,8 @@ struct Model {
     /* the routed feed-forward's */
     rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_sorted = 0, b_eoff = 0, b_ecnt = 0;
     rad_buf b_egu = 0, b_edn = 0, b_emoe = 0, b_sgu = 0, b_sout = 0, b_sgate = 0;
+    rad_buf b_emoe_d = 0;   /* local (aux split): VRAM copy of b_emoe (MoeQ::Wire::moe_d) */
+    rad_buf b_sorted2 = 0, b_eoff2 = 0;   /* local: the second piece's routing planes (step_auxpipe) */
     ActQ  a_eff{}, a_sff{};
     /* The rotated codes of the block input, for the routed arm only: `q` and `s` are used and `x`
      * stays zero, since the bf16 source is `a_x`, unrotated. Declared only when the container asks
@@ -232,6 +235,16 @@ struct Model {
     /* The routed arm's activations are int8 (MoeQ::a8): int8 connection codes under experts
      * with an int8 row. */
     bool    arm8 = false;
+    ActQ  a_hr_h{};      /* local (aux split): host copy of the routed input codes for the aux card,
+                            * where they sit in VRAM (split, or the rotated trunk's own) */
+    int64_t aux_r = 0;     /* local: routed experts per layer on the rank's card (split) */
+    /* Local (aux split, RADIANCE_AUX_PERM): per trunk layer, the checkpoint expert each slot holds,
+     * coldest first, so the slots on the rank's card (the last aux_r) hold the hottest experts.
+     * Both instances take it as MoeQ::Config::expert_ids and the router is read in slot order
+     * (rad_weight_row_order), so the loader lays it out so at load and at every restore. */
+    std::vector<std::vector<int32_t>> perm;
+    rad_buf b_sorted_r = 0, b_eoff_r = 0, b_ecnt_r = 0, b_egu_r = 0, b_edn_r = 0;
+    ActQ  a_eff_r{};
 
     rad_buf b_h_out = 0, b_hout = 0, b_logits = 0;
 
@@ -264,6 +277,10 @@ struct Model {
     bool      span_on = false;
     bool      pipe_on = false;
     bool      cvec_has_pid = false;
+    bool      aux = false;      /* local: routed experts on the aux device */
+    bool      auxpipe_noted = false;
+    int64_t   pass_rows = 0;   /* local: the MoE pass the real declare chose (sizing declares reuse it) */
+    int32_t*  auxpipe_tbl = nullptr;   /* pinned {0, j} pairs, j = 0..rows: piece bounds */
     /* The rows of a piece of a spanned step: one checkpoint interval's, what the routed block's
      * pass is without --prefill-span-pass step (`moecfg.rows`). The connections' reads, the
      * indexer's windows, the delta net's pieces and the pipelined step's pieces are a piece tall
@@ -693,9 +710,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* Tokens per pass. 2048 is the linear-state checkpoint interval the scheduler clamps the
          * prefill chunk to, so the shipped configuration is one pass. It also sizes four buffers at
          * `rows * top_k`, so a smaller max_tok lowers it. */
-        mc.rows        = g.max_tok < 2048 ? g.max_tok : 2048;
+        /* Local (aux device): half the widest step, so the aux pipe's two pieces are passes. Each
+         * piece reads every aux-card expert's codes once, so 8192-token steps (checkpoint-interval
+         * 4096) read them half as often a token as 4096-token ones: Flash-Next IQR-V4 prefill
+         * +8-12% on R9700 + 8060S. RADIANCE_MOE_PASS_ROWS overrides it. */
+        /* A sizing declare (shape_probe, a smaller max_tok) takes the real declare's pass, as it
+         * takes span_on below: its buffers size each arena level for the step the real state
+         * runs, and a pass from its own max_tok would size them for half of it (a 4034-token mixed
+         * step overran moe_sorted_r). */
+        int64_t pass_rows = 2048;
+        if (ctx->shape_probe) {
+            const int64_t pr = g_model[rad_build_slot(ctx)].pass_rows;
+            if (pr > 0) pass_rows = pr;
+        } else {
+            if (rad_aux_device(b) >= 0 && (g.max_tok / 2) / 64 * 64 > pass_rows)
+                pass_rows = (g.max_tok / 2) / 64 * 64;
+            if (const char* e = std::getenv("RADIANCE_MOE_PASS_ROWS")) {
+                const long long v = std::atoll(e);
+                if (v >= 64 && v % 64 == 0) pass_rows = v;
+            }
+        }
+        m.pass_rows    = pass_rows;
+        mc.rows        = g.max_tok < pass_rows ? g.max_tok : pass_rows;
         /* A piece of a spanned step; `mc.rows` itself grows to the step under
-         * --prefill-span-pass step (below, once the span is known). */
+         * --prefill-span-pass step (below, once the span is known). Local: under the aux split
+         * the piece is the pass above (the aux pipe's two pieces), as moecfg.rows was in 2.1. */
         m.piece_rows   = mc.rows;
         if (mc.n_expert <= 0 || mc.top_k <= 0 || mc.top_k > mc.n_expert) {
             fprintf(stderr, "radiance: qwen4exp: the container describes %lld expert(s) with "
@@ -1117,7 +1156,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * piece's all-reduce, and keeps them), and a pass over the whole step reads each expert's
          * weight once for two or four times the rows. A calibration run keeps its pieces: its
          * statistics are taken a pass at a time. */
-        m.pass_step = ctx->span_pass_step != 0 && m.span_on && !m.pipe_on && !m.moecfg.calib;
+        /* Local: never beside an aux device (the aux pipe overlaps a pass with the other piece). */
+        m.pass_step = ctx->span_pass_step != 0 && m.span_on && !m.pipe_on && !m.moecfg.calib &&
+                      rad_aux_device(b) < 0;
         if (ctx->span_pass_step != 0 && !m.pass_step && g.rank == 0)
             rad_note(b, "--prefill-span-pass step: the routed pass stays one checkpoint interval "
                         "(%s)", !m.span_on ? "this deployment has no step wider than an interval"
@@ -1276,10 +1317,62 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The model's expert count, not this rank's: the router is replicated and scores every
      * expert. */
+    /* Local (aux device): the routed arm's buffers in pinned host memory, which both cards address;
+     * the aux card runs the expert GEMMs and the gather and must never read the rank's VRAM. */
+    m.aux = rad_aux_device(b) >= 0 && std::getenv("RADIANCE_AUX_MOE_OFF") == nullptr;
+    const int xdom = m.aux ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+    /* Local (aux pipe): step_auxpipe may project an attention layer's first rows (pre_rows, the
+     * indexer's too) before the previous layer's second piece is finished, so those outputs are
+     * live across that piece's MoE tail, which the declared order does not show; packed with its
+     * transients they were overwritten (KLD 0.3 on a short prompt from position 0 with the
+     * per-piece attention off). About 110 MiB on Flash-Next. */
+    if (m.aux) {
+        for (rad_buf x : { m.b_qg, m.b_k, m.b_v, m.qsaw.qk })
+            if (x) RAD_ARCH_TRY(rad_buf_concurrent(b, x));
+    }
+    /* Local (aux split): the last `aux_r` expert ids of every layer on the rank's card (an even
+     * count, so the parity classes line up), from RADIANCE_AUX_R_EXPERTS. */
+    m.aux_r = 0;
+    if (m.aux) {
+        const char* e = std::getenv("RADIANCE_AUX_R_EXPERTS");
+        const long long v = e ? std::atoll(e) : (long long)rad_aux_split(b);
+        if (v > 0 && v < m.moecfg.n_expert && m.moecfg.n_ff_shared > 0 && m.moecfg.expert_rot)
+            m.aux_r = v & ~3LL;
+    }
+    m.perm.clear();
+    if (m.aux_r) {
+        /* One line per trunk layer: n_expert distinct checkpoint expert ids, slot order. */
+        const char* pf = std::getenv("RADIANCE_AUX_PERM");
+        if (pf && *pf) {
+            FILE* f = std::fopen(pf, "r");
+            bool ok = f != nullptr;
+            const int64_t ne = m.moecfg.n_expert;
+            for (int64_t l = 0; ok && l < g.n_layer; ++l) {
+                std::vector<int32_t> row((size_t)ne);
+                std::vector<char> seen((size_t)ne, 0);
+                for (int64_t e = 0; ok && e < ne; ++e) {
+                    int v2 = -1;
+                    ok = std::fscanf(f, "%d", &v2) == 1 && v2 >= 0 && v2 < ne && !seen[(size_t)v2];
+                    if (ok) { row[(size_t)e] = v2; seen[(size_t)v2] = 1; }
+                }
+                if (ok) m.perm.push_back(std::move(row));
+            }
+            if (f) std::fclose(f);
+            if (!ok) {
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_AUX_PERM %s: want %lld lines of a "
+                                "permutation of 0..%lld; ignored\n", pf, (long long)g.n_layer,
+                        (long long)ne - 1);
+                m.perm.clear();
+            } else if (g.rank == 0) {
+                fprintf(stderr, "radiance: qwen4exp: aux split -- expert placement by %s (hottest "
+                                "on the rank's card)\n", pf);
+            }
+        }
+    }
     m.b_rlogits = decl_b(b, nm.f("moe_logits"), g.act_dtype, {T, m.moecfg.n_expert_all});
     m.b_eids    = decl_b(b, nm.f("moe_ids"),    RAD_I32,     {T, m.moecfg.top_k});
-    m.b_ew      = decl_b(b, nm.f("moe_ew"),     g.act_dtype, {T, m.moecfg.top_k});
-    m.b_eoff    = decl_b(b, nm.f("moe_eoff"),   RAD_I32,     {m.moecfg.n_expert + 1});
+    m.b_ew      = decl_b(b, nm.f("moe_ew"),     g.act_dtype, {T, m.moecfg.top_k}, RAD_BUF_TRANSIENT, xdom);
+    m.b_eoff    = decl_b(b, nm.f("moe_eoff"),   RAD_I32,     {m.moecfg.n_expert + 1}, RAD_BUF_TRANSIENT, xdom);
     /* PERSIST, not transient. `moe_scatter` writes the per-expert histogram and no declared op
      * reads it (rad_route_report is a handoff, not an op), so as a transient liveness would let a
      * later buffer alias it, and a wide prefill chunk would corrupt the counts (even negative).
@@ -1291,12 +1384,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_ecnt    = decl_b(b, nm.f("moe_ecnt"),   RAD_I32,
                          {g.n_layer + 1, m.moecfg.n_expert_all}, RAD_BUF_PERSIST);
     RAD_ARCH_TRY(rad_route_table(b, m.b_ecnt));
-    m.b_sorted  = decl_b(b, nm.f("moe_sorted"), RAD_I32,     {ER});
-    m.b_egu     = decl_b(b, nm.f("moe_egu"),    g.act_dtype, {ER, 2 * m.moecfg.n_ff_exp});
-    m.a_eff.x   = decl_b(b, nm.f("moe_eff"),    g.act_dtype, {ER, m.moecfg.n_ff_exp});
+    m.b_sorted  = decl_b(b, nm.f("moe_sorted"), RAD_I32,     {ER}, RAD_BUF_TRANSIENT, xdom);
+    m.b_egu     = decl_b(b, nm.f("moe_egu"),    g.act_dtype, {ER, 2 * m.moecfg.n_ff_exp}, RAD_BUF_TRANSIENT, xdom);
+    m.a_eff.x   = decl_b(b, nm.f("moe_eff"),    g.act_dtype, {ER, m.moecfg.n_ff_exp}, RAD_BUF_TRANSIENT, xdom);
     /* ER rows, not max_tok: an expert plane has one row per (token, slot). declare_qs's default
      * would make it `top_k` times too short and the gated quantiser would overrun it (see
-     * ActQ::declare_qs). */
+     * ActQ::declare_qs). Local (aux device): the routed arm's planes in `xdom`; the input codes
+     * the connection writes stay in VRAM under a split (the rank's experts read them there). */
+    const int hdom = m.aux_r ? RAD_DOMAIN_DEVICE : xdom;
     if (m.arm8) {
         /* The int8 routed arm's two pairs, rotated at a scale a 128 and written by their
          * producers: the gated product's by gated_had_quant_i8g, the input's by the read. */
@@ -1304,20 +1399,72 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * as well so that the gated intermediate can use the down projection's own activation
          * format. */
         RAD_ARCH_TRY(m.a_eff.declare_qs(b, nm, g, "moe_eff", m.moecfg.n_ff_exp, ER, true,
-                                        m.moecfg.expert_iqr != 0, RAD_SCALE_GROUP));
+                                        m.moecfg.expert_iqr != 0, RAD_SCALE_GROUP, xdom));
         m.a_eff.q8_fed = m.a_eff.q8_rot = true;
         if (!m.trunk_rot) {
             RAD_ARCH_TRY(m.a_hr.declare_qs(b, nm, g, "moe_hr", g.n_embd, 0, true, false,
-                                           RAD_SCALE_GROUP));
+                                           RAD_SCALE_GROUP, hdom));
             m.a_hr.q8_fed = m.a_hr.q8_rot = true;
         }
     } else {
-        RAD_ARCH_TRY(m.a_eff.declare_qs(b, nm, g, "moe_eff", m.moecfg.n_ff_exp, ER));
+        RAD_ARCH_TRY(m.a_eff.declare_qs(b, nm, g, "moe_eff", m.moecfg.n_ff_exp, ER, false, true,
+                                        RAD_SCALE_GROUP, xdom));
         if (m.moecfg.expert_rot)
-            RAD_ARCH_TRY(m.a_hr.declare_qs(b, nm, g, "moe_hr", g.n_embd));
+            RAD_ARCH_TRY(m.a_hr.declare_qs(b, nm, g, "moe_hr", g.n_embd, 0, false, true,
+                                           RAD_SCALE_GROUP, hdom));
     }
-    m.b_edn     = decl_b(b, nm.f("moe_edn"),    g.act_dtype, {ER, g.n_embd});
-    m.b_emoe    = decl_b(b, nm.f("moe_out"),    g.act_dtype, {T, g.n_embd});
+    /* Local (aux device): the aux instance's host copy of its input codes where they sit in VRAM
+     * -- under a split, or where a rotated trunk's connections write the block input's codes as
+     * the trunk's own (`a_x`). MoeQ::pass_aux pushes the pass's rows (Wire::hin). */
+    if (m.aux && (m.aux_r || (m.arm8 && m.trunk_rot))) {
+        RAD_ARCH_TRY(m.a_hr_h.declare_qs(b, nm, g, "moe_hr_h", g.n_embd, 0, m.arm8, !m.arm8,
+                                         RAD_SCALE_GROUP, RAD_DOMAIN_HOST));
+        if (m.arm8) m.a_hr_h.q8_fed = m.a_hr_h.q8_rot = true;
+    }
+    if (m.aux_r) {
+        const int64_t nr = m.aux_r;
+        m.b_sorted_r = decl_b(b, nm.f("moe_sorted_r"), RAD_I32, {ER});
+        m.b_eoff_r   = decl_b(b, nm.f("moe_eoff_r"), RAD_I32, {m.moecfg.n_expert + 1});
+        /* The partner's own counts (not the routing table: the aux instance's router reports). */
+        m.b_ecnt_r   = decl_b(b, nm.f("moe_ecnt_r"), RAD_I32, {g.n_layer + 1, m.moecfg.n_expert_all},
+                              RAD_BUF_PERSIST);
+        m.b_egu_r    = decl_b(b, nm.f("moe_egu_r"), g.act_dtype, {ER, 2 * m.moecfg.n_ff_exp});
+        m.a_eff_r.x  = decl_b(b, nm.f("moe_eff_r"), g.act_dtype, {ER, m.moecfg.n_ff_exp});
+        if (m.arm8) {
+            RAD_ARCH_TRY(m.a_eff_r.declare_qs(b, nm, g, "moe_eff_r", m.moecfg.n_ff_exp, ER, true,
+                                              false, RAD_SCALE_GROUP));
+            m.a_eff_r.q8_fed = m.a_eff_r.q8_rot = true;
+        } else {
+            RAD_ARCH_TRY(m.a_eff_r.declare_qs(b, nm, g, "moe_eff_r", m.moecfg.n_ff_exp, ER));
+        }
+        m.b_edn_r    = decl_b(b, nm.f("moe_edn_r"), g.act_dtype, {ER, g.n_embd});
+        if (!m.b_sorted_r || !m.b_eoff_r || !m.b_ecnt_r || !m.b_egu_r || !m.b_edn_r)
+            return RAD_E_INVAL;
+        fprintf(stderr, "radiance: qwen4exp: aux split -- experts %lld..%lld of each layer on the "
+                        "rank's card, the rest on the aux device\n",
+                (long long)(m.moecfg.n_expert - nr), (long long)m.moecfg.n_expert - 1);
+    }
+    m.b_edn     = decl_b(b, nm.f("moe_edn"),    g.act_dtype, {ER, g.n_embd}, RAD_BUF_TRANSIENT, xdom);
+    m.b_emoe    = decl_b(b, nm.f("moe_out"),    g.act_dtype, {T, g.n_embd}, RAD_BUF_TRANSIENT, xdom);
+    m.b_emoe_d = 0;
+    if (m.aux_r) {
+        /* Persistent: lane 1 writes it while lane 0 runs, and the host output it copies is read
+         * on lane 1 too. */
+        m.b_emoe_d = decl_b(b, nm.f("moe_out_d"), g.act_dtype, {T, g.n_embd}, RAD_BUF_PERSIST);
+        if (!m.b_emoe_d) return RAD_E_INVAL;
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_emoe));
+    }
+    /* Local (aux device): the second of two passes in flight routes into its own planes. */
+    if (m.aux) {
+        m.b_sorted2 = decl_b(b, nm.f("moe_sorted2"), RAD_I32, {ER}, RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
+        m.b_eoff2   = decl_b(b, nm.f("moe_eoff2"), RAD_I32, {m.moecfg.n_expert + 1}, RAD_BUF_PERSIST,
+                             RAD_DOMAIN_HOST);
+        if (!m.b_sorted2 || !m.b_eoff2) return RAD_E_INVAL;
+    }
+    /* Local (aux device): the expert planes only the aux card touches live in its own memory. */
+    if (m.aux)
+        for (rad_buf x : { m.b_egu, m.a_eff.x, m.a_eff.q, m.a_eff.s, m.a_eff.q8, m.a_eff.s8, m.b_edn })
+            if (x) RAD_ARCH_TRY(rad_buf_aux_local(b, x));
     if (m.moecfg.n_ff_shared > 0) {
         m.b_sgu   = decl_b(b, nm.f("moe_sgu"),   g.act_dtype, {T, 2 * m.moecfg.n_ff_shared});
         m.a_sff.x = decl_b(b, nm.f("moe_sff"),   g.act_dtype, {T, m.moecfg.n_ff_shared});
@@ -1452,7 +1599,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.logits = m.b_rlogits; mw.ids = m.b_eids; mw.ew = m.b_ew;
     mw.sorted = m.b_sorted;  mw.eoff = m.b_eoff; mw.ecnt = m.b_ecnt;
     mw.ecnt_pitch = m.moecfg.n_expert_all;
-    mw.egu = m.b_egu; mw.eff = m.a_eff; mw.edn = m.b_edn; mw.moe = m.b_emoe;
+    mw.sorted2 = m.b_sorted2; mw.eoff2 = m.b_eoff2;
+    /* Local (aux device): the aux instance reads its input from the host copy (MoeQ::Wire::hin) */
+    if (m.aux && (m.a_hr_h.q8 || m.a_hr_h.q)) mw.hin = m.a_hr_h;
+    mw.egu = m.b_egu; mw.eff = m.a_eff; mw.edn = m.b_edn; mw.moe = m.b_emoe; mw.moe_d = m.b_emoe_d;
     mw.sgu = m.b_sgu; mw.sff = m.a_sff; mw.sout = m.b_sout; mw.sgate = m.b_sgate;
 
     HyperConn::Wire hw{};
@@ -1722,11 +1872,94 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         lay.mlp.ar_out_take = lay.hc_ffn.ar_take();
         lay.mlp.hr_in = fcfg.rotate != 0;
+        lay.mlp.aux = m.aux;
+        if (m.aux_r) {
+            /* Split: this instance holds ids [0, n - aux_r) on the aux card and routes; the
+             * partner holds the rest and the shared arm on the rank's card. */
+            /* The boundary moves by one where it would leave either side an odd count of
+             * quantised experts (a whole bf16 expert is served apart, MoeQ's `prot`). */
+            int64_t nb = m.moecfg.n_expert - m.aux_r;
+            {
+                auto plain = [&](int64_t e) {
+                    RadEncoding en{};
+                    const long long ge = m.perm.empty() ? (long long)e
+                                                        : (long long)m.perm[(size_t)l][(size_t)e];
+                    return weight_enc(b, nm.f("blk.%lld.ffn_gate_up_exps.%lld.weight",
+                                              (long long)l, ge), &en) &&
+                           en.n_planes == 1 && en.plane[0].dtype == RAD_BF16;
+                };
+                /* The nearest even boundary leaving each side an even count of plain experts:
+                 * each instance needs an even total and an even quantised count. */
+                std::vector<int64_t> pls;
+                for (int64_t e = 0; e < m.moecfg.n_expert; ++e) if (plain(e)) pls.push_back(e);
+                auto ok = [&](int64_t at) {
+                    int64_t k = 0;
+                    for (int64_t e : pls) k += e < at;
+                    return at > 0 && at < m.moecfg.n_expert && at % 2 == 0 && k % 2 == 0;
+                };
+                const int64_t want = nb;
+                for (int64_t d = 0; d < m.moecfg.n_expert; d += 2) {
+                    if (ok(want - d)) { nb = want - d; break; }
+                    if (ok(want + d)) { nb = want + d; break; }
+                }
+                int64_t pl = 0, pr = 0;
+                for (int64_t e : pls) (e < nb ? pl : pr)++;
+                if (l < 3 || pl || pr)
+                    fprintf(stderr, "radiance: qwen4exp: layer %lld split at %lld (%lld + %lld plain)\n",
+                            (long long)l, (long long)nb, (long long)pl, (long long)pr);
+            }
+            MoeQ::Src mi = ms;
+            mi.cfg.n_expert = nb;
+            mi.shared = nullptr; mi.shared_gate = nullptr;
+            lay.mlp.rpart = &lay.mlp_r;
+            /* Hot-first: local expert e of each instance is slot expert_base + e, which holds
+             * checkpoint expert perm[l][expert_base + e] (MoeQ::Config::expert_ids). */
+            const int32_t* const ord = m.perm.empty() ? nullptr : m.perm[(size_t)l].data();
+            if (ord && (int64_t)m.perm[(size_t)l].size() != m.moecfg.n_expert_all) {
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_AUX_PERM gives layer %lld %zu experts "
+                                "and the router scores %lld\n", (long long)l,
+                        m.perm[(size_t)l].size(), (long long)m.moecfg.n_expert_all);
+                return RAD_E_INVAL;
+            }
+            mi.cfg.expert_ids = ord;
+            RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, mi, false, false, kArNone,
+                                         lay.hc_ffn.op_ar_write != 0));
+            /* The router (this instance's; the partner routes externally) read in slot order:
+             * declared row s is the checkpoint's row perm[l][s], so label s scores the expert slot
+             * s holds. The loader copies the rows so at load and on every page-in after a fleet
+             * park (core/format/share.cpp), so nothing reorders them at run time. */
+            if (ord) {
+                if (!lay.mlp.w_router) return RAD_E_INVAL;
+                RAD_ARCH_TRY(rad_weight_row_order(b, lay.mlp.w_router, ord,
+                                                  m.moecfg.n_expert_all));
+            }
+            MoeQ::Src mr = ms;
+            mr.cfg.n_expert    = m.moecfg.n_expert - nb;
+            mr.cfg.expert_base = nb;
+            mr.cfg.expert_ids  = ord ? ord + nb : nullptr;
+            MoeQ::Wire wr = mw;
+            wr.hr = m.a_hr;
+            wr.hin = ActQ{};   /* the rank's experts read the VRAM codes */
+            wr.sorted = m.b_sorted_r; wr.eoff = m.b_eoff_r; wr.ecnt = m.b_ecnt_r;
+            wr.sorted2 = 0; wr.eoff2 = 0;
+            wr.egu = m.b_egu_r; wr.eff = m.a_eff_r; wr.edn = m.b_edn_r;
+            lay.mlp_r.ar_out_take = lay.mlp.ar_out_take;
+            lay.mlp_r.hr_in = lay.mlp.hr_in;
+            lay.mlp_r.aux_part = true;
+            /* Its counts land in the routing table's row too, at its slots (MoeQ::ecnt_table). */
+            lay.mlp_r.ecnt_table = m.b_ecnt;
+            lay.mlp_r.ecnt_table_pitch = m.moecfg.n_expert_all;
+            mr.cfg.ext_router  = 1;   /* routed by lay.mlp (Wire::ids, Wire::ew) */
+            RAD_ARCH_TRY(lay.mlp_r.declare(b, nm, g, (int)l, wr, mr, false, false, kArNone,
+                                           lay.hc_ffn.op_ar_write != 0));
+            RAD_ARCH_TRY(lay.mlp.declare_split_combine(b));
+        } else
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, false, false, kArNone,
                                      lay.hc_ffn.op_ar_write != 0));
         /* The write behind the block takes its gather where it can, declared after the block so
-         * the buffers it reads are the block's outputs in declaration order. */
-        {
+         * the buffers it reads are the block's outputs in declaration order. Not beside an aux
+         * device: the gather runs there, so the expert rows never cross the link. */
+        if (!m.aux) {
             HyperConn::GatherSrc gs{};
             gs.ye     = lay.mlp.w.edn;
             gs.ew     = lay.mlp.w.ew;
@@ -2040,6 +2273,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
 
         m.mtp.media = m.media;
+        m.mtp.aux = m.aux;
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)g.n_layer, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
                                    m.w_tok, m.w_lm_head, m.hccfg, g.max_spec, tw, ts));
         /* A head pass refills the rope table ahead of the head's ops (step), while the carry
@@ -2316,6 +2550,157 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     }
 }
 
+/* Local (aux device): a step of one prefill sequence in two pieces (a span of 2), the routed experts
+ * of one piece on the aux card while the rank's card runs the other piece's mixer. Per layer, on the
+ * rank's card: the mixer's first piece; at its hand-off the previous layer's second piece finishes
+ * (wait for its experts, combine, write, read this layer's input) and this layer's first piece goes
+ * to the aux card; the mixer's second piece (beside those experts); the second piece goes to the aux
+ * card; the first piece finishes. A layer whose mixer reads every row first (full attention, whose
+ * indexer and attention run whole) and the PLE layer finish both pieces before it. Each piece routes
+ * into its own planes (Wire::sorted2) and is waited for by its own lane mark. */
+static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu);
+struct AuxPipe {
+    RadCtx* c; Model* m; const RadBatch* batch;
+    int64_t T, R, li;
+    bool    pending, prepped0;
+    int64_t r0(int p) const { return p ? R : 0; }
+    int64_t rn(int p) const { return p ? T - R : R; }
+};
+static void auxpipe_prep(AuxPipe& a, int64_t li, int p) {
+    const Layer& l = a.m->layers[(size_t)li];
+    l.hc_mix.write(a.c, a.T, a.r0(p), a.rn(p));
+    l.hc_ffn.read(a.c, a.T, a.r0(p), a.rn(p));
+    l.mlp.pass(a.c, a.T, a.r0(p), a.rn(p), false, nullptr, false, p, 1);
+}
+static void auxpipe_fin(AuxPipe& a, int64_t li, int p, bool read_next) {
+    const Layer& l = a.m->layers[(size_t)li];
+    l.mlp.pass(a.c, a.T, a.r0(p), a.rn(p), false, nullptr, false, p, 2);
+    l.hc_ffn.write(a.c, a.T, a.r0(p), a.rn(p));
+    l.proj.step(a.c, a.batch, a.r0(p), a.rn(p));
+    if (read_next && li + 1 < (int64_t)a.m->layers.size())
+        a.m->layers[(size_t)li + 1].hc_mix.read(a.c, a.T, a.r0(p), a.rn(p));
+}
+/* This layer's first piece goes to the aux card before the previous layer's second piece is
+ * waited for: it touches other rows and other routing planes, and the aux card's queue then runs
+ * the two back to back instead of idling through that piece's combine and writes. */
+static void auxpipe_hand(void* u, int64_t, int64_t) {
+    AuxPipe& a = *(AuxPipe*)u;
+    if (!a.prepped0) { auxpipe_prep(a, a.li, 0); a.prepped0 = true; }
+    if (a.pending) { auxpipe_fin(a, a.li - 1, 1, true); a.pending = false; }
+}
+
+/* The rows of step_auxpipe's first piece: a pass for a spanned step, else half the step rounded to
+ * the delta net's chunk (64), so a step of one pass or less runs in two pieces too. 0 where the
+ * step is too short to cut. */
+static int64_t auxpipe_rows(const Model& m, int64_t T) {
+    const int64_t R = m.moecfg.rows;
+    if (T > R) return T <= 2 * R ? R : 0;
+    const int64_t h = ((T / 2) + 63) / 64 * 64;
+    return h >= 64 && h < T ? h : 0;
+}
+/* The step's piece bounds {0, R, T} on the card for a first piece of R rows: the pass case is
+ * pipe_bounds'; otherwise {0, R} from the pinned table (never rewritten, so a copy the card runs
+ * late reads the same bytes) and T from the step's cu_seqlens. Either way {0, T - R} follows at
+ * element 4, from the same table. */
+static const int32_t* auxpipe_bounds(RadCtx* c, const RadBatch* batch, Model& m, int64_t R,
+                                     const int32_t* pcu) {
+    if (!m.b_pipe_cu) return nullptr;
+    const int64_t n = m.moecfg.rows + 1;
+    if (!m.auxpipe_tbl) {
+        m.auxpipe_tbl = (int32_t*)rad_dev_alloc(n * 2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (!m.auxpipe_tbl) return nullptr;
+        for (int64_t j = 0; j < n; ++j) { m.auxpipe_tbl[2 * j] = 0; m.auxpipe_tbl[2 * j + 1] = (int32_t)j; }
+    }
+    const int64_t T = batch->n_tok;
+    if (T - R < 0 || T - R >= n) return nullptr;
+    int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
+    const RadStream s = rad_stream(c);
+    /* {0, T - R} at d + 4: the second piece's bounds from its own first row. */
+    if (rad_memcpy_async(d + 4, m.auxpipe_tbl + 2 * (T - R), 2 * sizeof(int32_t), s) != RAD_OK)
+        return nullptr;
+    if (R == m.moecfg.rows) return pcu;
+    if (rad_memcpy_async(d, m.auxpipe_tbl + 2 * R, 2 * sizeof(int32_t), s) != RAD_OK ||
+        rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK)
+        return nullptr;
+    return d;
+}
+
+static void step_auxpipe(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu_pass,
+                         int64_t R) {
+    const Geom& g = m.g;
+    const int64_t T = batch->n_tok;
+    const int32_t* pcu = auxpipe_bounds(c, batch, m, R, pcu_pass);
+    if (!pcu) { step_serial(c, batch, m, pcu_pass); return; }
+    if (!m.auxpipe_noted) {
+        m.auxpipe_noted = true;
+        fprintf(stderr, "radiance: qwen4exp: prefill steps of %lld+ rows run two pieces of %lld, "
+                        "routed experts of one beside the other's mixer (aux device)\n",
+                (long long)R + 1, (long long)R);
+    }
+    RAD_ISSUE(c, m.op_embed,
+              praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
+    m.mrows.step(c, batch, m.a_x.x, T);
+    if (m.ple_layer >= 0) m.ple.ids(c, batch);
+    m.enter.step(c, T);
+    if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
+        RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+
+    AuxPipe a{c, &m, batch, T, R, 0, false, false};
+    const int64_t L = (int64_t)m.layers.size();
+    if (L > 0) {
+        if (m.ple_layer == 0) m.ple.step(c, batch);
+        for (int p = 0; p < 2; ++p) m.layers[0].hc_mix.read(c, T, a.r0(p), a.rn(p));
+    }
+    for (int64_t li = 0; li < L; ++li) {
+        const Layer& l = m.layers[(size_t)li];
+        a.li = li;
+        a.prepped0 = false;
+        ArPieces pc{};
+        pc.rows = R; pc.done = auxpipe_hand; pc.u = &a; pc.cu = pcu; pc.in_ready = true;
+        /* An attention layer runs its indexer and attention a piece at a time where it can: the
+         * first piece's whole chain needs only the previous layer's first piece, so it runs while
+         * the aux card is still on that layer's second piece's experts. */
+        static const bool noqp = std::getenv("RADIANCE_AUXPIPE_NOQP") != nullptr;
+        const bool qpieces = l.full && !noqp && l.attn.takes_qsa_pieces(batch, &pc) &&
+                             l.qsa.takes_piece(batch, R) && l.qsa.takes_piece(batch, T - R);
+        const bool pieces = qpieces || (!l.full && l.gdn.takes_pieces(batch, &pc));
+        /* Otherwise an attention layer projects its first piece's rows before the previous layer's second
+         * piece is finished: those rows' input is final, and the card works through them while
+         * the aux card is still on that piece's experts. */
+        static const bool nopre = std::getenv("RADIANCE_AUXPIPE_NOPRE") != nullptr;
+        if (l.full && !qpieces && !nopre && a.pending && l.attn.takes_pre()) {
+            l.attn.pre_rows(c, T, R);
+            l.qsa.pre_rows(c, l.attn.w.h, T, R);
+            pc.pre = R;
+        }
+        /* A mixer that reads every row first needs the previous layer's second piece now. */
+        if (!pieces && a.pending) { auxpipe_fin(a, li - 1, 1, true); a.pending = false; }
+        if (qpieces) {
+            for (int p = 0; p < 2; ++p) {
+                l.qsa.step_piece(c, l.attn.w.h, batch, a.r0(p), a.rn(p), p == 0 ? pcu : pcu + 4, true);
+                l.attn.step_piece(c, batch, &pc, p, true);
+            }
+        } else if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu_pass, kQsaSelect, true, pc.pre);
+                             l.attn.step(c, batch, false, &pc); }
+        else        l.gdn.step(c, batch, false, &pc);
+        if (!a.prepped0) { auxpipe_prep(a, li, 0); a.prepped0 = true; }
+        if (a.pending) { auxpipe_fin(a, li - 1, 1, true); a.pending = false; }
+        auxpipe_prep(a, li, 1);
+        l.mlp.route_report(c);
+        const bool ple_next = li + 1 == m.ple_layer;
+        auxpipe_fin(a, li, 0, !ple_next);
+        if (ple_next || li + 1 == L) {
+            auxpipe_fin(a, li, 1, !ple_next);
+            if (ple_next) {
+                m.ple.step(c, batch);
+                for (int p = 0; p < 2; ++p) m.layers[(size_t)li + 1].hc_mix.read(c, T, a.r0(p), a.rn(p));
+            }
+        } else {
+            a.pending = true;
+        }
+    }
+}
+
 /* A full-attention layer's indexer keys behind its attention's launches (QsaIndexer::deferrable,
  * SideOps): store_keys's three stages in turn, one a call, and whatever is left at flush(). */
 struct QsaSide {
@@ -2471,10 +2856,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     const int32_t* pcu = pipe_bounds(c, batch, m);
     const bool pid_serial =
-        m.cvec_has_pid && (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 ||
-                           (batch->control_vector & 3) != 0);
-    if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
-    else                                step_serial(c, batch, m, pcu);
+        m.cvec_has_pid &&
+        (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || (batch->control_vector & 3) != 0);
+    /* Local: the aux pipe (step_auxpipe) issues no DFlash2 taps and serves no checkpoint cut, and
+     * a control vector with a pid takes the serial step; such steps take upstream's chain. */
+    static const bool auxpipe_off = std::getenv("RADIANCE_AUXPIPE_OFF") != nullptr;
+    const int64_t apr = m.aux && !auxpipe_off && !pid_serial && m.n_taps == 0 &&
+                        batch->ckpt_cut <= 0 && pcu && batch->n_seq == 1 &&
+                        batch->phase == RAD_PHASE_PREFILL ? auxpipe_rows(m, T) : 0;
+    if (apr > 0) step_auxpipe(c, batch, m, pcu, apr);
+    else if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
+    else                                     step_serial(c, batch, m, pcu);
 
     /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
      * DFlash2 tap or lm_head calibration site reads the final layer. Skip output_hc when no rows

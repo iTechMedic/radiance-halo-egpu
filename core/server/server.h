@@ -305,6 +305,7 @@ struct ServerOptions {
     bool gen_lora_merge = false;
 
     std::string api_key;
+    bool        api_key_remote_only = false;   /* local: --api-key-remote-only */
     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an
      * operator reaches the box by that the loopback IP check cannot know. Case-insensitive. */
     std::vector<std::string> local_hosts;
@@ -376,6 +377,16 @@ public:
     /* The identity the keyless "loopback only" guards accept: loopback socket, no foreign
      * Origin, and a Host that names this box (server::local_operator, http.cpp). */
     bool local_operator(const HttpRequest& req) const;
+    /* Local: the request passed the key gate -- a key is set, and it is not a loopback caller let
+     * through keyless by --api-key-remote-only (a loopback caller that did present the key, as
+     * the transport recorded in `authenticated`, counts). Every guard that opens up "with a key"
+     * reads this, never opt_.api_key directly: under --api-key-remote-only a key is set while a
+     * keyless loopback caller -- a DNS-rebinding page, a localhost proxy -- must still meet
+     * local_operator's rule. */
+    bool keyed(const HttpRequest& req) const {
+        return !opt_.api_key.empty() &&
+               (!opt_.api_key_remote_only || req.authenticated || !req.peer_is_loopback());
+    }
     void stop();
     /* stop() without the transport: for a server behind a Front (front.h), which owns the socket.
      * Ends video and shape jobs and drains finished generations. */

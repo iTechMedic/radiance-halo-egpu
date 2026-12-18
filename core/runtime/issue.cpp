@@ -405,7 +405,11 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
             t.host[e] = t.cur[(size_t)e];
         }
         walked = t.n;
-        const int rc = rad_memcpy_async(t.dev, t.host, t.n * (int64_t)sizeof(void*), cur_stream());
+        /* Local: an aux op reads the pinned array itself (its entries never move), so nothing is
+         * uploaded to the rank's card, which the aux card must not read. */
+        const bool aux_tab = plans_[h].info && plans_[h].info->aux;
+        const int rc = aux_tab ? RAD_OK
+                               : rad_memcpy_async(t.dev, t.host, t.n * (int64_t)sizeof(void*), cur_stream());
         if (rc < 0)
             return abort_step_msg(h, rc,
                                   fmt("operand %d: the weight table could not be uploaded", operand));
@@ -419,6 +423,7 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
         WtabBatch own;
         WtabBatch& b = wtab_gather_ ? wtab_acc_ : own;
         const size_t slot = (size_t)(&t - wtabs_.data());
+        const bool aux_tab = plans_[h].info && plans_[h].info->aux;   /* local: never patched (below) */
         auto one = [&](int64_t e) -> int {
             void* p = nullptr;
             RAD_TRY(resolve(e, &p));
@@ -426,6 +431,9 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
             for (uint32_t i = 0; i < b.patch.n; ++i)
                 if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = p; return RAD_OK; }
             if (t.cur[(size_t)e] == p) return RAD_OK;
+            /* Local: an aux op's weights are pinned in the host pool for good, and its table is
+             * never uploaded to (or patched on) the rank's card. */
+            if (aux_tab) return RAD_E_STATE;
             const uint32_t k = b.patch.n;
             b.patch.dst[k] = static_cast<void**>(t.dev) + e;
             b.patch.val[k] = p;
@@ -445,7 +453,7 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
         } else {
             for (int32_t e : t.pend) RAD_TRY(one(e));
         }
-        if (!wtab_gather_) {
+        if (!wtab_gather_ && !aux_tab) {   /* local: an aux table never adds to the batch */
             const int rc = wtab_dispatch(b);
             if (rc < 0)
                 return abort_step_msg(h, rc,
@@ -516,7 +524,7 @@ int Ctx::weight_table_tensor(rad_op h, int operand, const WeightTable& t, const 
     out->rank      = e0.rank + 1;
     out->shape[0]  = t.n;
     out->stride[0] = 0;
-    out->data      = t.dev;
+    out->data      = plans_[h].info && plans_[h].info->aux ? (void*)t.host : t.dev;
     return RAD_OK;
 }
 
@@ -746,6 +754,17 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                               ? "has no host kernel for this band, and the placement planner put "
                                 "it on the host anyway"
                               : "has no device kernel for this band");
+    /* Local (aux device): an aux op runs only on lane 2, the aux card's stream, and lane 2 runs
+     * nothing else; its kernel has code for that card only, and its operands live where that card
+     * reads them. */
+    const bool aux_op = p.info && p.info->aux;
+    if (aux_op != (lane_ == 2))
+        return abort_step_msg(h, RAD_E_STATE,
+                              aux_op ? fmt("is an aux op (declared in rad_aux_window) issued on lane %d; "
+                                           "issue it on lane 2", lane_)
+                                     : std::string("is issued on lane 2 (the aux device) but was not "
+                                                   "declared in rad_aux_window"));
+    if (aux_op) aux_pending_ = true;
     /* The second lane's window (rad_lane1_window_begin): its concurrent buffers are live only across
      * it, so lane 1 runs nothing outside it, and lane 0 joins lane 1 before it runs an op outside
      * it, on either side: a transient of such an op may share bytes with a concurrent buffer. An op
@@ -825,6 +844,11 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
              * arena_base + BufferInfo::arena_offset. */
             tt = buf_tmpl_[bh];
             touches_host |= buf_host_[bh] != 0;
+            if (buf_aux_[bh] && !aux_op)
+                return abort_step_msg(h, RAD_E_STATE,
+                                      fmt("operand %d names buffer '%s', which lives on the aux card "
+                                          "(rad_buf_aux_local), and this op runs on the rank's card", i,
+                                          program_->buffers[bh].name.c_str()));
             if (o.offset) {
                 int64_t d;
                 if (!byte_delta(buf_bits_[bh], o.offset, &d))
@@ -1134,7 +1158,14 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * region 0 and the second user is ordered behind the first, giving up the overlap but not
      * correctness. That also covers lane 0 before lane 1 exists, since a lane built later has
      * nothing ordering it behind lane 0's earlier work. */
-    if (ip.args.scratch_bytes > 0 && dom != RAD_DOMAIN_HOST && arena_.scratch_regions() > 1) {
+    if (aux_op) {
+        /* Local: the aux scratch, bound at prepare; one stream uses it, in order. */
+        if (ip.args.scratch_bytes > aux_scratch_bytes_)
+            return abort_step_msg(h, RAD_E_SCRATCH,
+                                  fmt("aux kernel %s asks for %lld bytes of scratch; the aux region "
+                                      "holds %lld", ip.row && ip.row->info ? ip.row->info->name : "?",
+                                      (long long)ip.args.scratch_bytes, (long long)aux_scratch_bytes_));
+    } else if (ip.args.scratch_bytes > 0 && dom != RAD_DOMAIN_HOST && arena_.scratch_regions() > 1) {
         /* Per-lane regions: nothing to order. Region 1 holds what an op the second lane may issue
          * asked for at declare (Program::scratch_bytes_lane1); a larger request there comes from an
          * op with a transient buffer outside rad_buf_concurrent, which breaks Ctx::lane1_'s rule 3
@@ -1217,6 +1248,8 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     const bool peer = p.collective && dom == RAD_DOMAIN_DEVICE;
     if (peer) rad_dev_peer_launch(1);
     int s;
+    /* Local: the backend's current device is per thread; an aux kernel's shim may ask it. */
+    if (aux_op) rad_dev_set(program_->aux_device);
     if (profiling_ && dom == RAD_DOMAIN_HOST) {
 
         /* A host-site op is timed on the host wall clock; a device event pair around it would
@@ -1297,6 +1330,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         s = ip.launch(la, cur_stream());
     }
     if (peer) rad_dev_peer_launch(0);
+    if (aux_op) rad_dev_set(device_);
     /* A read-ahead beside a host gather stops with its kernel (runtime/rowprefetch.h). */
     if (rowpf_beside_) row_prefetch_done();
     if (hold) {
@@ -1469,15 +1503,15 @@ int Ctx::host_join_wait(bool drain) {
     ++n_host_syncs_;
     if (drain) {
         ++n_host_drains_;
-        RAD_TRY(rad_stream_sync(cur_stream()));
-        host_touch_pending_[lane_] = false;
-        if (lane1_) {
-            RAD_TRY(rad_stream_sync(lane_ ? stream_ : lane1_));
-            host_touch_pending_[lane_ ^ 1] = false;
-        }
+        /* Every built stream, whichever lane issues: an untracked operand may be any lane's
+         * (local: lane 2, the aux card's stream, reads and writes host memory too). */
+        RAD_TRY(rad_stream_sync(stream_));
+        if (lane1_) RAD_TRY(rad_stream_sync(lane1_));
+        if (aux_stream_) RAD_TRY(rad_stream_sync(aux_stream_));
+        for (bool& t : host_touch_pending_) t = false;
         return RAD_OK;
     }
-    for (int l = 0; l < 2; ++l) {
+    for (int l = 0; l < 3; ++l) {
         if (!host_touch_pending_[l]) continue;
         RAD_TRY(rad_event_sync(host_touch_ev_[l]));
         host_touch_pending_[l] = false;
@@ -1526,6 +1560,15 @@ int Ctx::abort_step(rad_op h, int band, int dom, const IssuePlan& ip, int64_t n,
      * and there is no fallback (spec §17). */
     RAD_ERR("%s; the step is aborted (a kernel that refuses at issue was selected wrongly)",
             step_fail_.c_str());
+    /* Local: the step's shape, for a refusal that depends on the batch. */
+    if (batch_)
+        RAD_ERR("  step batch: phase=%d n_tok=%lld n_seq=%lld max_q_len=%d (decode %d, prefill %d) "
+                "n_seq_decode=%lld n_tok_decode=%lld n_spec=%d draft_pass=%d max_ctx_len=%d lane=%d",
+                (int)batch_->phase, (long long)batch_->n_tok, (long long)batch_->n_seq,
+                (int)batch_->max_q_len, (int)batch_->max_q_len_decode,
+                (int)batch_->max_q_len_prefill, (long long)batch_->n_seq_decode,
+                (long long)batch_->n_tok_decode, (int)batch_->n_spec, (int)batch_->draft_pass,
+                (int)batch_->max_ctx_len, lane_);
 
     step_status_ = status;
     return status;
@@ -1667,6 +1710,17 @@ int rad_lane_join(RadCtx* c, int from, int to) {
     if (!c) return RAD_E_INVAL;
     return static_cast<rad::Ctx*>(c)->lane_join(from, to);
 }
+int rad_lane_mark(RadCtx* c, int slot) {
+    if (!c) return RAD_E_INVAL;
+    return static_cast<rad::Ctx*>(c)->lane_mark(slot);
+}
+RadStream rad_lane_stream(RadCtx* c) {
+    return c ? static_cast<rad::Ctx*>(c)->cur_stream() : nullptr;
+}
+int rad_lane_wait_mark(RadCtx* c, int slot) {
+    if (!c) return RAD_E_INVAL;
+    return static_cast<rad::Ctx*>(c)->lane_wait_mark(slot);
+}
 
 int rad_route_report(RadCtx* c, int layer, const RadRouting* r) {
     if (!c) return RAD_E_INVAL;
@@ -1679,13 +1733,20 @@ int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert) {
 
 int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows,
                         int64_t n_embd) {
-    return c ? static_cast<rad::Ctx*>(c)->xp_predict(next, h, r0, rows, n_embd) : RAD_E_INVAL;
+    if (!c) return RAD_E_INVAL;
+    /* Local: no expert prefetch beside an aux device (its tables must never see a VRAM copy). */
+    if (static_cast<rad::Ctx*>(c)->has_aux()) return RAD_OK;
+    return static_cast<rad::Ctx*>(c)->xp_predict(next, h, r0, rows, n_embd);
 }
 int rad_expert_prefetch_mark(RadCtx* c) {
-    return c ? static_cast<rad::Ctx*>(c)->xp_mark() : RAD_E_INVAL;
+    if (!c) return RAD_E_INVAL;
+    if (static_cast<rad::Ctx*>(c)->has_aux()) return RAD_OK;
+    return static_cast<rad::Ctx*>(c)->xp_mark();
 }
 int rad_expert_prefetch_step(RadCtx* c, int layer) {
-    return c ? static_cast<rad::Ctx*>(c)->xp_step(layer) : RAD_E_INVAL;
+    if (!c) return RAD_E_INVAL;
+    if (static_cast<rad::Ctx*>(c)->has_aux()) return RAD_OK;
+    return static_cast<rad::Ctx*>(c)->xp_step(layer);
 }
 int rad_cpu_tail_on(RadCtx* c) {
     return c && static_cast<rad::Ctx*>(c)->ct_on() ? 1 : 0;

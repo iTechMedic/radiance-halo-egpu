@@ -119,6 +119,7 @@
 
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -278,20 +279,25 @@ template <uint32_t PITCH, uint32_t ND>
 __device__ __forceinline__ void moeq_stage_i8(uint16_t* __restrict__ lds, uint32_t row, uint32_t k0,
                                               const uint32_t (&w)[ND]) {
     static_assert(ND == 4 || ND == 8, "sixteen or thirty-two elements");
-    typedef __fp16 v2hf __attribute__((ext_vector_type(2)));
+    /* Local (our 2026-11-15 port): b + 128 as the low byte of the f16 0x64XX (1024 + b + 128),
+     * then 2^-8 and -4.5 in one packed fma: 2^-8 b exactly, two VALU a pair of codes instead of
+     * four conversions, four multiplies and two packs. */
+    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
     uint16_t* p = lds + (size_t)row * (PITCH / 2u) + k0;
+    const h2 mul = { (_Float16)0.00390625f, (_Float16)0.00390625f };
+    const h2 add = { (_Float16)-4.5f, (_Float16)-4.5f };
 #pragma unroll
     for (uint32_t i = 0; i < ND / 4u; ++i) {
         uint32_t d[8];
 #pragma unroll
         for (uint32_t x = 0; x < 4; ++x) {
-            const int32_t v = (int32_t)w[i * 4 + x];
-            const float f0 = (float)((v << 24) >> 24) * 0.00390625f;
-            const float f1 = (float)((v << 16) >> 24) * 0.00390625f;
-            const float f2 = (float)((v << 8) >> 24) * 0.00390625f;
-            const float f3 = (float)(v >> 24) * 0.00390625f;
-            d[2 * x]     = __builtin_bit_cast(uint32_t, (v2hf)__builtin_amdgcn_cvt_pkrtz(f0, f1));
-            d[2 * x + 1] = __builtin_bit_cast(uint32_t, (v2hf)__builtin_amdgcn_cvt_pkrtz(f2, f3));
+            const uint32_t u = w[i * 4 + x] ^ 0x80808080u;           /* b + 128, each byte */
+            const uint32_t lo = __builtin_amdgcn_perm(0x64646464u, u, 0x05010400u);   /* bytes 0,1 */
+            const uint32_t hi = __builtin_amdgcn_perm(0x64646464u, u, 0x05030402u);   /* bytes 2,3 */
+            const h2 vlo = __builtin_bit_cast(h2, lo) * mul + add;
+            const h2 vhi = __builtin_bit_cast(h2, hi) * mul + add;
+            d[2 * x] = __builtin_bit_cast(uint32_t, vlo);
+            d[2 * x + 1] = __builtin_bit_cast(uint32_t, vhi);
         }
         *(v4u*)(p + i * 16)     = v4u{ d[0], d[1], d[2], d[3] };
         *(v4u*)(p + i * 16 + 8) = v4u{ d[4], d[5], d[6], d[7] };
@@ -324,6 +330,29 @@ __device__ __forceinline__ moeq_v4i moeq_frag8(const uint16_t* __restrict__ lds,
     return *(const moeq_v4i*)((const uint8_t*)lds + (size_t)(row0 + (lane & 15u)) * P8 + ks);
 }
 __device__ __forceinline__ float moeq_i8_raw(int s) { return (float)s * 0x1p-16f; }
+
+/* ---- Local (2026-11-19): the int8 path (libr4d's I8) ------------------------------------------
+ *
+ * Against an int8 activation at W4 2 and 3 (w4nl64a8i8h, w4nl32a8i8h) the kernels can stage both
+ * operands as int8 bytes and run gfx11's v_wmma_i32_16x16x16_iu8, as libr4d does at gfx1201: the
+ * activation's codes as they are, the codebook at kW4nlI8's levels (halo_args.h, libr4d's set),
+ * kW4nlI8Unit folded into the subgroup scale. A fragment is sixteen bytes a lane instead of the f16
+ * path's thirty-two, and the f16 path is bound by its LDS fragment reads (halving them took 16% off
+ * Flash-Next's down GEMM at a 4096-token step). The int32 sums ride in the f32 accumulators as bits
+ * (moeq_acc reads them back), so the fold and the store are the f16 path's. Staging, pitch and
+ * fragments are W4 5's above (moeq_stage_b8, moeq_pitch8, moeq_frag8); unlike W4 5 this path keeps
+ * two or four scale groups a pass, hence the sums in the f32 accumulators rather than moeq_v8i. */
+/* kW4nlI8's sixteen entries (the magnitudes, then their negatives) as moeq_w4_e4m3's table. */
+#define MOEQ_W4NL_I8_TAB { 0x2a1d1106u, 0x745f4a3au, 0xd6e3effau, 0x8ca1b6c6u }
+__device__ __forceinline__ v8f moeq_mma8(moeq_v4i a, moeq_v4i b, v8f c) {
+    return __builtin_bit_cast(v8f, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                                       true, a, true, b, __builtin_bit_cast(moeq_v8i, c), false));
+}
+template <bool I8>
+__device__ __forceinline__ float moeq_acc(float x) {
+    if constexpr (I8) return (float)__builtin_bit_cast(int, x);
+    else return x;
+}
 
 /* The w4nl codes of 32 K elements (four packed dwords, moeq_w4_expand's order: dword i holds
  * elements 8i..8i+3 in its low nibbles and 8i+4..8i+7 in its high ones) straight to f16 at (row,
@@ -384,15 +413,27 @@ __device__ __forceinline__ v16hf moeq_frag(const uint16_t* __restrict__ lds, uin
  * SIMD), hence the waves-per-EU floor: the down tile's two-half form drew 196 and ran at half the
  * occupancy, 18% slower. The floor is two blocks a WGP (MTP * WGN / 2 waves a SIMD); not at W4 3,
  * whose four scale groups' accumulators would spill under it. */
+/* Local: the body is the kernel itself, its chained form's completion a scope guard, so every
+ * return reaches halo_chain_done once (what 2.2.0's __device__ body + wrapper does). With the body a
+ * separate function the four classes were by-value copies: every block loaded all four and picked
+ * the run's class a field at a time (27 s_cselect, 7 more s_load_b128), where kernel arguments are
+ * picked by one address -- Flash-Next's int8-activation down GEMM was ~4% slower on the 8060S. */
 template <int W4, bool ES, uint32_t NTL, uint32_t WGN, uint32_t HC, uint32_t FKP, uint32_t MTP = 2,
-          uint32_t WMP = 1>
-__device__ __forceinline__ void moe_gemm_q_kernel_body(
+          uint32_t WMP = 1, class CH = HaloUnchained, bool I8 = false>
+__global__ __launch_bounds__((ES ? 1u : MTP / WMP) * WGN * kWave)
+__attribute__((amdgpu_waves_per_eu(!ES && MTP >= 4u && W4 != 3 ? (W4 == 5 && NTL == 4u && WMP == 1u ? 6u : MTP / WMP * WGN / 2u) : 1u)))
+void moe_gemm_q_kernel(
     const uint8_t* __restrict__ Aq, const float* __restrict__ As,
     const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
     uint16_t* __restrict__ Y, const uint32_t* __restrict__ map,
     uint32_t T, uint32_t N, uint32_t n_expert, uint32_t top_k,
     uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab) {
+    if (CH::on) halo_chain_wait();
+    struct ChainDone {
+        __device__ ~ChainDone() { if (CH::on) halo_chain_done(); }
+    } chain_done_;
+    (void)chain_done_;
     /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift (1 for two classes, 2 for four), bit 4
      * kModeNl, bits 8+ `parts`. */
     const uint32_t a_sorted = mode & 1u, cshift = (mode >> 1) & 3u, parts = mode >> 8;
@@ -424,8 +465,12 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
     /* W4 5: both operands int8 in LDS (moeq_stage_b8), the integer WMMA. */
     constexpr bool kI8 = W4 == 5;
     static_assert(!kI8 || kSubT == 1u, "the int8 experts' form is one scale group a block");
+    /* Local: the int8 path (I8, the w4nl codebook at kW4nlI8's levels) at W4 2 and 3: W4 5's int8
+     * LDS rows and fragments, its sums in the f32 accumulators (moeq_mma8). */
+    static_assert(!I8 || W4 == 2 || W4 == 3, "the int8 path reads the w4nl codebook's int8 levels");
+    constexpr bool kB8 = kI8 || I8;   /* both operands staged as int8 bytes */
     constexpr uint32_t kP8 = moeq_pitch8(FKP);
-    constexpr uint32_t kLdsRow = kI8 ? kP8 / 2u : kPitch / 2u;   /* uint16 a staged row */
+    constexpr uint32_t kLdsRow = kB8 ? kP8 / 2u : kPitch / 2u;   /* uint16 a staged row */
     /* Passes in flight: the K loop's register ring (see the pipelining note at the loop). */
     constexpr uint32_t kPD = WM > 1u ? 1u : 2u;
 
@@ -877,7 +922,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
                     uint32_t w[kSeg / 4u];
 #pragma unroll
                     for (uint32_t x = 0; x < kSeg / 4u; ++x) w[x] = aok[p] ? apre[sl][p].d[x] : 0u;
-                    if constexpr (kI8) moeq_stage_b8<kP8>(s_a, r, sk, w);
+                    if constexpr (kB8) moeq_stage_b8<kP8>(s_a, r, sk, w);
                     else if (ai8) moeq_stage_i8<kPitch>(s_a, r, sk, w);
                     else     moeq_stage<kPitch>(s_a, r, sk, w);
                 }
@@ -890,6 +935,12 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
                         uint32_t w[4];
 #pragma unroll
                         for (int x = 0; x < 4; ++x) w[x] = bok[p] ? bpre[sl][p].d[x] : 0u;
+                        if constexpr (I8) {
+                            constexpr uint32_t t8[4] = MOEQ_W4NL_I8_TAB;
+                            moeq_w4_expand(w, t8, o);
+                            moeq_stage_b8<kP8>(s_b, r, sk, o);
+                            continue;
+                        }
                         if constexpr (W4 != 4) {
                             if (nl) { moeq_stage_nl<kPitch>(s_b, r, sk, w, tab.v); continue; }
                         }
@@ -920,7 +971,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
                                 s_ws[(b * kSub + q) * FN + nn] =
                                     halo_fp8::e4m3((uint32_t)(((sok ? pws[sl][b] : 0u) >> (8 * q)) &
                                                               0xFFu)) *
-                                    (kW4G64Scale * kMoeF16Fix);
+                                    (I8 ? kW4G64Scale * kW4nlI8Unit : kW4G64Scale * kMoeF16Fix);
                     } else {
                         /* The 2^120 deq16_e4m3 leaves out rides here (see the file header). */
                         s_ws[nn] = sok ? halo_fp8::bscale(pws[sl][0]) * kMoeF16Fix : 0.0f;
@@ -957,6 +1008,20 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
                                     true, ai[i], true, bi[j], rawi[i][j], false);
                         return;
                     }
+                    if constexpr (I8) {
+                        moeq_v4i af[NM], bf[WN];
+#pragma unroll
+                        for (uint32_t i = 0; i < NM; ++i)
+                            af[i] = moeq_frag8<kP8>(s_a, (wgm * WM + i) * 16, ks, lane);
+#pragma unroll
+                        for (uint32_t j = 0; j < WN; ++j)
+                            bf[j] = moeq_frag8<kP8>(s_b, (wgn * WN + j) * 16, ks, lane);
+#pragma unroll
+                        for (uint32_t i = 0; i < NM; ++i)
+#pragma unroll
+                            for (uint32_t j = 0; j < WN; ++j)
+                                acc[i][j] = moeq_mma8(af[i], bf[j], fresh ? v8f(0.f) : acc[i][j]);
+                    } else {
                     v16hf af[NM], bf[WN];
 #pragma unroll
                     for (uint32_t i = 0; i < NM; ++i)
@@ -969,6 +1034,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
 #pragma unroll
                         for (uint32_t j = 0; j < WN; ++j)
                             acc[i][j] = halo::mma(af[i], bf[j], fresh ? v8f(0.f) : acc[i][j]);
+                    }
                 };
                 auto ksteps = [&](auto nmc) {
                 /* At W4 2-4 each scale group of the tile has its own accumulator, so no group's
@@ -1058,10 +1124,10 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
                                     for (uint32_t b = 0; b < kBpS; ++b) {
                                         const uint32_t base = b * kSub;
                                         const v8f* a0 = base == 0 ? &raw[i][j] : &rx[base - 1][i][j];
-                                        float v = (*a0)[t] * wq[base][j];
+                                        float v = moeq_acc<I8>((*a0)[t]) * wq[base][j];
 #pragma unroll
                                         for (uint32_t q = 1; q < kSub; ++q)
-                                            v += rx[base + q - 1][i][j][t] * wq[base + q][j];
+                                            v += moeq_acc<I8>(rx[base + q - 1][i][j][t]) * wq[base + q][j];
                                         out[i][j][t] += v * asv[b][i][t];
                                     }
                                 }
@@ -1128,22 +1194,6 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
     }
 }
 
-/* moe_gemm_q_kernel's chained form (halo_chain.h): the body above, bracketed so every block waits once and adds once. */
-template <int W4, bool ES, uint32_t NTL, uint32_t WGN, uint32_t HC, uint32_t FKP, uint32_t MTP = 2,
-          uint32_t WMP = 1, class CH = HaloUnchained>
-__global__ __launch_bounds__((ES ? 1u : MTP / WMP) * WGN * kWave)
-__attribute__((amdgpu_waves_per_eu(!ES && MTP >= 4u && W4 != 3 ? (W4 == 5 && NTL == 4u && WMP == 1u ? 6u : MTP / WMP * WGN / 2u) : 1u)))
-void moe_gemm_q_kernel(
-    const uint8_t* __restrict__ Aq, const float* __restrict__ As,
-    const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
-    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
-    uint16_t* __restrict__ Y, const uint32_t* __restrict__ map,
-    uint32_t T, uint32_t N, uint32_t n_expert, uint32_t top_k,
-    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab) {
-    if (CH::on) halo_chain_wait();
-    moe_gemm_q_kernel_body<W4, ES, NTL, WGN, HC, FKP, MTP, WMP>(Aq, As, c_even, c_odd, c_2, c_3, sorted, off, Y, map, T, N, n_expert, top_k, a_ld, as_ld, y_ld, mode, tab);
-    if (CH::on) halo_chain_done();
-}
 
 /* Where the (tile, run) decode grid ends and the run-aligned prefill grid begins: an average of 1.5
  * routed rows per expert (libr4d's r4d_moe_decode_band, same measurement). */
@@ -1291,7 +1341,7 @@ static inline long long moeq_down_dec_g(long long T) {
 }
 
 /* The sorted operand's decode kernel, defined below (its own note there). */
-template <int W4, class CH = HaloUnchained>
+template <int W4, class CH = HaloUnchained, bool I8 = false>
 __global__ __launch_bounds__(4 * kWave) void moe_down_dec_kernel(
     const uint8_t* __restrict__ Aq, const float* __restrict__ As,
     const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
@@ -1302,8 +1352,9 @@ __global__ __launch_bounds__(4 * kWave) void moe_down_dec_kernel(
 /* One body for the fp8 and w4 launchers, which differ only in the weight dtype and its pitches, so
  * their shape checks cannot drift apart. `ncls` is 2 for the two-class op (the odd class at N_odd /
  * K_odd) or 4 for the four-class one (classes 1..3 at N_1/K_1..N_3/K_3, `y` at operand 12). */
-template <int W4>
+template <int W4, bool I8 = false>
 int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
+    static_assert(!I8 || W4 == 2 || W4 == 3, "the int8 path is the w4nl codebook's (W4 2, 3)");
     if (ncls != 2 && ncls != 4) return HALO_NO(RAD_E_INVAL);
     const RadTensor* Aq     = halo_opt(a, 0);
     const RadTensor* As     = halo_opt(a, 1);
@@ -1471,7 +1522,7 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     MoeTab tabv{};
     for (int i = 0; i < 4; ++i) tabv.v[i] = tab[i];
     uint32_t mode_nl = 0;
-    if constexpr (W4 >= 1 && W4 <= 3)
+    if constexpr (W4 >= 1 && W4 <= 3 && !I8)   /* local: the int8 path stages its own levels */
         if (moeq_nl_tab(tab, &tabv)) mode_nl = kModeNl;
     const uint32_t mode = (a_sorted ? 1u : 0u) | (cshift << 1) | ((uint32_t)parts << 8) |
                           mode_nl | (ai8 ? kModeAi8 : 0u) |
@@ -1505,8 +1556,10 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
          * none, as libr4d's. */
         const bool chain = halo_geti_or(a, "chain", 0) != 0;
         /* At most four rows an expert under w4nl64a8i8h, the GEMV (halo_moe_gemv.hip), which
-         * stages no 16-row tile for each row. */
-        if constexpr (W4 == 2)
+         * stages no 16-row tile for each row. Local: on the exact f16 path only; the GEMV dots the
+         * table's f16 levels, and the int8 path (I8) keeps every form at kW4nlI8's levels so the
+         * forms agree byte for byte (HALO_MOE_I8=0 takes this path and the GEMV). */
+        if constexpr (W4 == 2 && !I8)
             if (form == 0 && g_moe_down_dec_pin == 0 && ncls == 2) {
                 const int grc = halo_moe_w4nl_gemv(a, stream, chain);
                 if (grc != RAD_E_UNSUPPORTED) return grc;
@@ -1524,7 +1577,7 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
             const unsigned slots  = (unsigned)((T < n_expert ? T : n_expert) + (T + 15) / 16);
             const unsigned groups = (unsigned)((N + 64 * g2 - 1) / (64 * g2));
 #define HALO_MOE_DD(ch_)                                                                          \
-            HALO_EMIT(stream, (moe_down_dec_kernel<W4, ch_>), dim3(slots + 1u, groups),           \
+            HALO_EMIT(stream, (moe_down_dec_kernel<W4, ch_, I8>), dim3(slots + 1u, groups),           \
                       dim3(4 * kWave), 0,                                                         \
                       (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,           \
                       (const int32_t*)off->data, (uint16_t*)Y->data,                              \
@@ -1550,25 +1603,25 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         }
         if constexpr (W4 >= 2 && W4 <= 4) {
             if (fk2)
-                rc = chain ? go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, 2 * kFK, 2, 1, r4dchain>,
+                rc = chain ? go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, 2 * kFK, 2, 1, r4dchain, I8>,
                                 dim3(tiles * 16u, ny), dim3(4 * kWave), nullptr)
-                           : go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, 2 * kFK>,
+                           : go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, 2 * kFK, 2, 1, HaloUnchained, I8>,
                                 dim3(tiles * 16u, ny), dim3(4 * kWave), nullptr);
             else
-                rc = chain ? go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK, 2, 1, r4dchain>,
+                rc = chain ? go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK, 2, 1, r4dchain, I8>,
                                 dim3(tiles * 16u, ny), dim3(4 * kWave), nullptr)
-                           : go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK>,
+                           : go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK, 2, 1, HaloUnchained, I8>,
                                 dim3(tiles * 16u, ny), dim3(4 * kWave), nullptr);
         } else if constexpr (W4 == 0) {
             /* Block fp8 at 32 columns a block, twice the blocks of the 64-column tile: a decode
              * step's few runs otherwise leave the grid too short to keep every CU streaming
              * (3-5% at four to thirty-two tokens; the same chain per element). */
-            rc = go(&moe_gemm_q_kernel<W4, true, 2, 2, 1, kFK>,
+            rc = go(&moe_gemm_q_kernel<W4, true, 2, 2, 1, kFK, 2, 1, HaloUnchained, I8>,
                     dim3(tiles * 16u, ny * 2u), dim3(2 * kWave), nullptr);
         } else {
-            rc = chain ? go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK, 2, 1, r4dchain>,
+            rc = chain ? go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK, 2, 1, r4dchain, I8>,
                             dim3(tiles * 16u, ny), dim3(4 * kWave), nullptr)
-                       : go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK>,
+                       : go(&moe_gemm_q_kernel<W4, true, 4, 4, 1, kFK, 2, 1, HaloUnchained, I8>,
                             dim3(tiles * 16u, ny), dim3(4 * kWave), nullptr);
         }
     } else {
@@ -1613,7 +1666,7 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         if (rc == RAD_OK) {
             constexpr uint32_t kAT = (uint32_t)(kAlignRows / 16);
             if (dn_wide) {
-                rc = go(&moe_gemm_q_kernel<W4, false, 8, 4, 2, kFK, kAT, 2>,
+                rc = go(&moe_gemm_q_kernel<W4, false, 8, 4, 2, kFK, kAT, 2, HaloUnchained, I8>,
                         dim3(gx, W4 == 0 ? 1u : (unsigned)(N / (2 * kPrefillCols))),
                         dim3(2 * kAT * kWave), map);
             } else if (wide_n) {
@@ -1634,17 +1687,17 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                 dim3(8 * kWave), map);
                     }
                 } else if (map)
-                    rc = go(&moe_gemm_q_kernel<W4, false, 8, 4, 1, kFK, kAT, 2>, dim3(gx, nyw),
+                    rc = go(&moe_gemm_q_kernel<W4, false, 8, 4, 1, kFK, kAT, 2, HaloUnchained, I8>, dim3(gx, nyw),
                             dim3(2 * kAT * kWave), map);
                 else
-                    rc = go(&moe_gemm_q_kernel<W4, false, 8, 4, 1, kFK>, dim3(nrow, nyw),
+                    rc = go(&moe_gemm_q_kernel<W4, false, 8, 4, 1, kFK, 2, 1, HaloUnchained, I8>, dim3(nrow, nyw),
                             dim3(8 * kWave), map);
             } else {
                 if (map)
-                    rc = go(&moe_gemm_q_kernel<W4, false, 4, 2, 1, kFK, kAT>, dim3(gx, ny),
+                    rc = go(&moe_gemm_q_kernel<W4, false, 4, 2, 1, kFK, kAT, 1, HaloUnchained, I8>, dim3(gx, ny),
                             dim3(2 * kAT * kWave), map);
                 else
-                    rc = go(&moe_gemm_q_kernel<W4, false, 4, 2, 1, kFK>, dim3(nrow, ny),
+                    rc = go(&moe_gemm_q_kernel<W4, false, 4, 2, 1, kFK, 2, 1, HaloUnchained, I8>, dim3(nrow, ny),
                             dim3(4 * kWave), map);
             }
         }
@@ -1683,21 +1736,32 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
  *
  * Sorted operand only: a run's activation rows are [rs, re) of `Aq` with no gather. Every row in a
  * run is a placed slot (the scatter fills exactly [0, off[n_expert])), so `sorted` is not read. */
-template <int W4>
-__device__ __forceinline__ void moe_down_dec_kernel_body(
+/* Local: the kernel itself with a scope guard for the chained form's completion, as
+ * moe_gemm_q_kernel (the by-value classes of a separate body cost every block ~100 instructions). */
+template <int W4, class CH, bool I8>
+__global__ __launch_bounds__(4 * kWave)
+void moe_down_dec_kernel(
     const uint8_t* __restrict__ Aq, const float* __restrict__ As,
     const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
     const int32_t* __restrict__ off, uint16_t* __restrict__ Y,
     uint32_t T, uint32_t N, uint32_t n_expert, uint32_t G,
     uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab) {
+    if (CH::on) halo_chain_wait();
+    struct ChainDone {
+        __device__ ~ChainDone() { if (CH::on) halo_chain_done(); }
+    } chain_done_;
+    (void)chain_done_;
     constexpr uint32_t FM = 16, FN = 64, NTHR = 4 * kWave;
     constexpr uint32_t kSub = W4 == 3 ? 4u : (W4 == 2 || W4 == 4) ? 2u : 1u;
     constexpr uint32_t NPT = kMaxExpert / NTHR;
     constexpr uint32_t kPitch = moeq_pitch(kFK);
     /* W4 5: int8 operands and the integer WMMA, as moe_gemm_q_kernel's (moeq_stage_b8). */
     constexpr bool kI8 = W4 == 5;
+    /* Local: the int8 path (I8) at W4 2 and 3, as moe_gemm_q_kernel's. */
+    static_assert(!I8 || W4 == 2 || W4 == 3, "the int8 path reads the w4nl codebook's int8 levels");
+    constexpr bool kB8 = kI8 || I8;   /* both operands staged as int8 bytes */
     constexpr uint32_t kP8 = moeq_pitch8(kFK);
-    constexpr uint32_t kLdsRow = kI8 ? kP8 / 2u : kPitch / 2u;
+    constexpr uint32_t kLdsRow = kB8 ? kP8 / 2u : kPitch / 2u;
     static_assert(kMaxExpert % NTHR == 0, "the offsets divide over the block's threads");
     static_assert(kFK % (kSub * 16u) == 0, "a scale group is whole WMMA K steps");
     static_assert(FM + FN <= NTHR, "a thread stages each row's and each column's scale");
@@ -1910,7 +1974,7 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
         for (uint32_t q = 0; q < kAP; ++q) {
             const uint32_t r = sn + q * kRPP;
             if (r >= FM) continue;
-            if constexpr (kI8) moeq_stage_b8<kP8>(s_a, r, sk, apre[q].d);
+            if constexpr (kB8) moeq_stage_b8<kP8>(s_a, r, sk, apre[q].d);
             else if (ai8) moeq_stage_i8<kPitch>(s_a, r, sk, apre[q].d);
             else     moeq_stage<kPitch>(s_a, r, sk, apre[q].d);
         }
@@ -1925,7 +1989,11 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
             } else if constexpr (W4 == 5) {
                 moeq_stage_b8<kP8>(s_b, r, sk, bpre[q].d);
             } else if constexpr (W4) {
-                if (nl) {
+                if constexpr (I8) {
+                    constexpr uint32_t t8[4] = MOEQ_W4NL_I8_TAB;
+                    moeq_w4_expand(bpre[q].d, t8, o);
+                    moeq_stage_b8<kP8>(s_b, r, sk, o);
+                } else if (nl) {
                     const uint32_t (&w4)[4] = *(const uint32_t (*)[4])bpre[q].d;
                     moeq_stage_nl<kPitch>(s_b, r, sk, w4, tab.v);
                 } else {
@@ -1945,7 +2013,7 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
                 for (uint32_t q = 0; q < kSub; ++q)
                     s_ws[q * FN + tid - FM] =
                         halo_fp8::e4m3((uint32_t)((pws >> (8 * q)) & 0xFFu)) *
-                        (kW4G64Scale * kMoeF16Fix);
+                        (I8 ? kW4G64Scale * kW4nlI8Unit : kW4G64Scale * kMoeF16Fix);
             } else {
                 s_ws[tid - FM] = (W4 || tid == FM)
                                      ? halo_fp8::bscale(pws) * kMoeF16Fix : 0.0f;
@@ -1964,9 +2032,15 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
                     moeq_frag8<kP8>(s_b, wave * 16, ks, lane), rawi, false);
                 return;
             }
-            const v16hf af = moeq_frag<kPitch>(s_a, 0, ks, lane);
-            const v16hf bf = moeq_frag<kPitch>(s_b, wave * 16, ks, lane);
-            acc = halo::mma(af, bf, fresh ? v8f(0.f) : acc);
+            if constexpr (I8) {
+                const moeq_v4i af = moeq_frag8<kP8>(s_a, 0, ks, lane);
+                const moeq_v4i bf = moeq_frag8<kP8>(s_b, wave * 16, ks, lane);
+                acc = moeq_mma8(af, bf, fresh ? v8f(0.f) : acc);
+            } else {
+                const v16hf af = moeq_frag<kPitch>(s_a, 0, ks, lane);
+                const v16hf bf = moeq_frag<kPitch>(s_b, wave * 16, ks, lane);
+                acc = halo::mma(af, bf, fresh ? v8f(0.f) : acc);
+            }
         };
         if constexpr (kSub > 1) {
             constexpr uint32_t kG = kFK / kSub;
@@ -1992,9 +2066,9 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
                                                              halo::d_col(lane)];
 #pragma unroll
                 for (uint32_t t = 0; t < 8; ++t) {
-                    float v = raw[t] * wq[0];
+                    float v = moeq_acc<I8>(raw[t]) * wq[0];
 #pragma unroll
-                    for (uint32_t q = 1; q < kSub; ++q) v += rx[q - 1][t] * wq[q];
+                    for (uint32_t q = 1; q < kSub; ++q) v += moeq_acc<I8>(rx[q - 1][t]) * wq[q];
                     out[t] += v * as[t];
                 }
             } else if constexpr (W4) {
@@ -2037,19 +2111,6 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
     }
 }
 
-/* moe_down_dec_kernel's chained form (halo_chain.h): the body above, bracketed so every block waits once and adds once. */
-template <int W4, class CH>
-__global__ __launch_bounds__(4 * kWave)
-void moe_down_dec_kernel(
-    const uint8_t* __restrict__ Aq, const float* __restrict__ As,
-    const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
-    const int32_t* __restrict__ off, uint16_t* __restrict__ Y,
-    uint32_t T, uint32_t N, uint32_t n_expert, uint32_t G,
-    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab) {
-    if (CH::on) halo_chain_wait();
-    moe_down_dec_kernel_body<W4>(Aq, As, c_even, c_odd, c_2, c_3, off, Y, T, N, n_expert, G, a_ld, as_ld, y_ld, mode, tab);
-    if (CH::on) halo_chain_done();
-}
 
 }  // namespace
 
@@ -2078,8 +2139,12 @@ extern "C" int halo_rad_moe_gemm_w4a8(const RadArgs* a, RadStream stream) {
  * w4a8i8h are form 1's, w4nl64a8i8h / w4nl32a8i8h forms 2 and 3. */
 static int moe_w4a8i8(const RadArgs* a, RadStream stream, int ncls) {
     const char* wdt = halo_gets(a, "dtype");
-    if (wdt && !std::strcmp(wdt, "w4nl64a8i8h")) return moe_gemm_launch<2>(a, stream, ncls);
-    if (wdt && !std::strcmp(wdt, "w4nl32a8i8h")) return moe_gemm_launch<3>(a, stream, ncls);
+    /* Local: the int8 path (libr4d's I8) unless HALO_MOE_I8=0 keeps the exact f16 one. */
+    static const bool i8 = [] { const char* e = std::getenv("HALO_MOE_I8"); return !(e && e[0] == '0'); }();
+    if (wdt && !std::strcmp(wdt, "w4nl64a8i8h"))
+        return i8 ? moe_gemm_launch<2, true>(a, stream, ncls) : moe_gemm_launch<2>(a, stream, ncls);
+    if (wdt && !std::strcmp(wdt, "w4nl32a8i8h"))
+        return i8 ? moe_gemm_launch<3, true>(a, stream, ncls) : moe_gemm_launch<3>(a, stream, ncls);
     if (wdt && (!std::strcmp(wdt, "w4a8i8") || !std::strcmp(wdt, "w4a8i8h")))
         return moe_gemm_launch<1>(a, stream, ncls);
     return HALO_NO(RAD_E_DTYPE);

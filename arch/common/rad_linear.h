@@ -88,7 +88,7 @@ struct ActQ {
      * overruns the arena (core/runtime/issue.cpp refuses such an issue). */
     int declare_qs(RadBuilder* b, Names& nm, const Geom& g, const char* name, int64_t n,
                    int64_t rows = 0, bool i8 = false, bool fp8_pair = true,
-                   int64_t i8_group = RAD_SCALE_GROUP) {
+                   int64_t i8_group = RAD_SCALE_GROUP, int domain = RAD_DOMAIN_DEVICE) {
         g8 = i8_group;
         /* bf16 linears read only `x` (Geom::w_bf16), so declare no codes; an unused plane would
          * still take arena space. */
@@ -96,13 +96,13 @@ struct ActQ {
         const int64_t m = rows > 0 ? rows : g.max_tok;
         if (fp8_pair) {
             if (group <= 0) return RAD_E_INVAL;
-            q = decl_b(b, nm.f("%s.q", name), RAD_F8E4M3, { m, n });
-            s = decl_b(b, nm.f("%s.s", name), RAD_F32,    { m, (n + group - 1) / group });
+            q = decl_b(b, nm.f("%s.q", name), RAD_F8E4M3, { m, n }, RAD_BUF_TRANSIENT, domain);
+            s = decl_b(b, nm.f("%s.s", name), RAD_F32,    { m, (n + group - 1) / group }, RAD_BUF_TRANSIENT, domain);
             if (!q || !s) return RAD_E_INVAL;
         }
         if (i8) {
-            q8 = decl_b(b, nm.f("%s.q8", name), RAD_I8,  { m, n });
-            s8 = decl_b(b, nm.f("%s.s8", name), RAD_F32, { m, (n + g8 - 1) / g8 });
+            q8 = decl_b(b, nm.f("%s.q8", name), RAD_I8,  { m, n }, RAD_BUF_TRANSIENT, domain);
+            s8 = decl_b(b, nm.f("%s.s8", name), RAD_F32, { m, (n + g8 - 1) / g8 }, RAD_BUF_TRANSIENT, domain);
             if (!q8 || !s8) return RAD_E_INVAL;
         }
         return (fp8_pair || i8) ? RAD_OK : RAD_E_INVAL;
@@ -391,6 +391,9 @@ struct ArPieces {
      * lane behind the previous block's piece), so a block with its own norm takes the piece path
      * as one with an external input does and skips that norm. */
     bool in_ready = false;
+    /* Rows [0, pre) of the block's input projections the caller already issued (pre_rows), ahead
+     * of the second piece's input: the block projects only rows [pre, T). 0 for none. */
+    int64_t pre = 0;
     bool cuts(int64_t T) const { return done && rows > 0 && T > rows; }
     void hand(int64_t r0, int64_t n) { done(u, r0, n); ++handed; }
 };

@@ -38,6 +38,15 @@ struct LoadedPlugins {
     /* The registry declare selects through: an engine's own share of the process set
      * (Registry::share), or null for the process registry itself, as the tools use. */
     Registry*                   registry = nullptr;
+    /* Local: this engine's aux device (-1 none) and the routed experts a layer its declare keeps on
+     * the rank's card. Per engine, not per process: in a fleet a model without --aux-device
+     * declares beside one that has it. */
+    int                         aux_device = -1;
+    int64_t                     aux_split = 0;
+    /* Local: the aux registry declare initialises aux kernels through: an engine's own share of
+     * rad_aux_registry() (so it can release exactly its own instances), or null for the process
+     * aux registry itself, as the tools use. */
+    Registry*                   aux_registry = nullptr;
 
     /* `name@version`, space separated, in hierarchy order; what a benchmark records as the
      * libraries measured. */
@@ -192,6 +201,11 @@ int rad_reference_ops(const Program& p, std::vector<std::string>* out);
 int rad_gate_reference_kernels(const Program& p, bool allow, const char* what);
 
 Registry& rad_tools_registry();
+/* Local: the aux device's registry and its loader (kernel libraries only). */
+Registry& rad_aux_registry();
+int rad_tools_aux_device();   /* -1 until rad_tools_load_aux_kernels succeeded */
+int rad_tools_load_aux_kernels(const std::string& home, const std::vector<std::string>& hierarchy,
+                               int device);
 
 /* Engines in one process (docs/MULTIMODEL.md §3.3). Each holds, while it lives, a contiguous block
  * of `n_ranks` instance slots, whose first is its RadBuildCtx::slot_base, and a claim on its

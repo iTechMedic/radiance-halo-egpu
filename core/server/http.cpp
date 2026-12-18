@@ -743,6 +743,26 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
     const std::string api_key = o.api_key;
     const bool cors = o.cors;
+    /* Local (--api-key-remote-only): the socket, never the attributed caller, decides -- and
+     * only for a caller that is the machine itself. A loopback socket that carries a forwarding
+     * header (a localhost reverse proxy or tunnel relaying someone else) or a foreign Origin (a
+     * browser page on another site) is treated as remote and must send the key. llama-swap on
+     * the same box sends neither and stays keyless. (--trusted-proxy is refused with the flag,
+     * config.cpp.) */
+    const bool remote_only = o.api_key_remote_only;
+    auto loopback_socket = [](const httplib::Request& q) {
+        if (q.has_header("X-Forwarded-For") || q.has_header("Forwarded") ||
+            q.has_header("X-Real-IP"))
+            return false;
+        HttpRequest r;
+        r.raw_peer = q.remote_addr + ":" + std::to_string(q.remote_port);
+        if (q.has_header("Origin")) {
+            r.headers["Origin"] = q.get_header_value("Origin");
+            r.headers["Host"] = q.get_header_value("Host");
+            if (r.is_cross_origin()) return false;
+        }
+        return r.peer_is_loopback();
+    };
     const std::vector<std::string> trusted = o.trusted_proxies;
     /* The two addresses every bridged request carries: the socket as the kernel saw it, and
      * the caller the vouched chain names. Only the first is ever read for authority. The
@@ -794,7 +814,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     };
 
     /* What a request must pass before its body is read, so a refused one never has it buffered. */
-    auto gate = [api_key, cors, key_ok, who](const httplib::Request& hreq,
+    auto gate = [api_key, cors, key_ok, who, remote_only, loopback_socket](const httplib::Request& hreq,
                                              httplib::Response& hres) -> bool {
         if (cors) {
             hres.set_header("Access-Control-Allow-Origin", "*");
@@ -814,7 +834,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         const bool reads  = m == "GET" || m == "HEAD";
         const bool probe  = p == "/health" || p == "/v1/health" || p == "/" || p == "/dashboard";
         const bool exempt = (reads && (probe || p == "/ping")) || (p == "/ping" && m == "POST");
-        if (!api_key.empty() && !exempt) {
+        if (!api_key.empty() && !exempt && !(remote_only && loopback_socket(hreq))) {
             if (!key_ok(hreq)) {
                 /* Logged in Server::error_response's format; the gate answers before the router. */
                 RAD_INFO("req refused from %s -> 401 authentication_error: invalid api key",
@@ -986,8 +1006,18 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * ways a socket client can carry it, and, with CORS off, by its Origin: a browser lets any
      * page open a socket to any host, and CORS is what would otherwise keep another site's page
      * out. True when the upgrade may proceed; false with the refusal in `s`. */
-    auto socket_gate = [api_key, cors, key_ok, who](const httplib::Request& q,
-                                                    httplib::Response& s) -> bool {
+    /* Whether a socket upgrade carries the key: either header form, or any Sec-WebSocket-Protocol
+     * header offering it (a client may send the list over several lines). */
+    auto socket_key_ok = [api_key, key_ok](const httplib::Request& q) -> bool {
+        if (api_key.empty()) return false;
+        if (key_ok(q)) return true;
+        const auto range = q.headers.equal_range("Sec-WebSocket-Protocol");
+        for (auto it = range.first; it != range.second; ++it)
+            if (offers_key(it->second, api_key)) return true;
+        return false;
+    };
+    auto socket_gate = [api_key, cors, socket_key_ok, who, remote_only, loopback_socket](
+                           const httplib::Request& q, httplib::Response& s) -> bool {
         auto refuse = [&](int status, const char* type, const std::string& why) {
             RAD_INFO("req refused from %s -> %d %s: %s", who(q).c_str(),
                      status, type, why.c_str());
@@ -1004,13 +1034,9 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
                 return refuse(403, "permission_error",
                               "a page on another origin may not open this socket (--no-cors)");
         }
-        bool proto_key_ok = false;
-        if (!api_key.empty() && !key_ok(q)) {
-            const auto range = q.headers.equal_range("Sec-WebSocket-Protocol");
-            for (auto it = range.first; it != range.second && !proto_key_ok; ++it)
-                proto_key_ok = offers_key(it->second, api_key);
-        }
-        if (!api_key.empty() && !key_ok(q) && !proto_key_ok)
+        /* Local (--api-key-remote-only): a loopback socket with no forwarding header and no
+         * foreign Origin passes keyless. */
+        if (!api_key.empty() && !(remote_only && loopback_socket(q)) && !socket_key_ok(q))
             return refuse(401, "authentication_error", "invalid api key");
         return true;
     };
@@ -1018,11 +1044,13 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         const SocketHandler h = *router.socket_for(path);
         svr.WebSocket(
             path,
-            [h, fill_peers, api_key](const httplib::Request& hreq, httplib::ws::WebSocket& ws) {
+            [h, fill_peers, socket_key_ok](const httplib::Request& hreq, httplib::ws::WebSocket& ws) {
                 HttpRequest req;
                 req.method = hreq.method;
                 req.path = hreq.path;
-                req.authenticated = !api_key.empty();
+                /* The gate let it in with the key, or (local: --api-key-remote-only) keyless from
+                 * a loopback socket, which is not authenticated. */
+                req.authenticated = socket_key_ok(hreq);
                 fill_peers(req, hreq);
                 for (auto& hd : hreq.headers) req.headers[hd.first] = hd.second;
                 for (auto& p : hreq.params) req.query[p.first] = p.second;

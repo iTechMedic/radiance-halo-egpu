@@ -267,6 +267,7 @@ struct TransportOptions {
      * per-request cap. */
     size_t      max_inflight_body_bytes = 0;
     std::string api_key;                  /* "" disables the check */
+    bool        api_key_remote_only = false;   /* local: a loopback socket passes the key gate */
     bool        cors = true;
     /* Config::keyless_remote_access: serve() logs the warning block while it is on. */
     bool        keyless_remote_access = false;

@@ -50,6 +50,7 @@ namespace rad {
  * grammar and lazy triggers reach the sampler and its derived reply parser comes back through
  * IChatTemplate::apply. */
 int Engine::run_server() {
+    warm_up();   /* local: RADIANCE_WARMUP, before the server listens (engine_kld.cpp) */
     /* The rank-0 sampler lets admission refuse, by name, a request whose sampling stage has no
      * kernel (IScheduler::admit). The tiers are passed even when they move nothing, because they
      * hold the session table the sessions view reads. */
@@ -569,6 +570,7 @@ int Engine::run_server() {
     o.host     = cfg_.host;
     o.port     = cfg_.port;
     o.api_key  = cfg_.api_key;
+    o.api_key_remote_only = cfg_.api_key_remote_only;   /* local: --api-key-remote-only */
     o.local_hosts = cfg_.allow_hosts;
     o.keyless_remote_access = cfg_.keyless_remote_access;
     o.trusted_proxies = cfg_.trusted_proxies;

@@ -8746,12 +8746,19 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
      * down 2048 x 512, every expert the same). */
     static const Proj kQwen4[] = { { "gate_up 1024 x 2048", 1024, 1024, 2048, 2048, 2, 128, false },
                                    { "down 2048 x 512", 2048, 2048, 512, 512, 1, 256, true } };
+    /* Fork (R4D_PERF_IQR_SHAPE=flashtp1): Flash-Next IQR-V4's whole-expert gate_up as the aux card
+     * runs it (1280 x 2560 in two parts; its down projection is w4nl64, not IQR), four bits only --
+     * the old libhalo --moetp1 --perfmoeiqr / --perfiqr shape. */
+    static const Proj kFlashTp1[] = { { "gate_up 1280 x 2560 (tp1)", 1280, 1280, 2560, 2560, 2, 128, false } };
     const char* shp = std::getenv("R4D_PERF_IQR_SHAPE");
-    const Proj* kProj = shp && !std::strcmp(shp, "qwen4") ? kQwen4 : kFlash;
+    const bool tp1 = shp && !std::strcmp(shp, "flashtp1");
+    const Proj* kProj = tp1 ? kFlashTp1 : shp && !std::strcmp(shp, "qwen4") ? kQwen4 : kFlash;
+    const int nProj = tp1 ? 1 : 2;
     static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7 };
     for (const int B : { 3, 4, 5 })
-        for (int pi = 0; pi < 2; ++pi) {
+        for (int pi = 0; pi < nProj; ++pi) {
             const Proj& P = kProj[pi];
+            if (tp1 && B != 4) continue;
             if (onlyB && B != onlyB) continue;
             if (onlyP >= 0 && (int)(&P - kProj) != onlyP) continue;
             const int64_t Nc[2] = { P.n0, P.n1 }, Kc[2] = { P.k0, P.k1 };

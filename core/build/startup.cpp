@@ -70,6 +70,40 @@ void rad_engine_release(const std::string& arch_plugin, int slot_base, int n_ran
     if (it != g_arch_engines.end() && --it->second <= 0) g_arch_engines.erase(it);
 }
 
+/* Local: the aux device's registry (--aux-device / --aux-kernels). Its device rows were checked
+ * against the aux card's code objects, so an aux op never resolves to a kernel that card cannot run.
+ * Never destroyed, for the reason above. */
+static std::vector<std::string> home_subdirs(const std::string& home, const char* sub);
+static int g_aux_device = -1;   /* set once the aux kernels loaded */
+static std::mutex g_aux_mu;
+int rad_tools_aux_device() { return g_aux_device; }
+
+Registry& rad_aux_registry() {
+    static Registry* r = new Registry();
+    return *r;
+}
+
+int rad_tools_load_aux_kernels(const std::string& home, const std::vector<std::string>& hierarchy,
+                               int device) {
+    /* Once a process: a fleet starts the same model's engine again after an unload, and the
+     * registry refuses a second copy of a library. One aux card a process. */
+    std::lock_guard<std::mutex> lk(g_aux_mu);
+    if (g_aux_device == device) return RAD_OK;
+    if (g_aux_device >= 0) {
+        RAD_ERR("--aux-device %d: this process already serves aux device %d; one aux card a process",
+                device, g_aux_device);
+        return RAD_E_INVAL;
+    }
+    Registry& r = rad_aux_registry();
+    r.set_code_device(device);
+    std::vector<std::string> kdirs = home_subdirs(home, "kernels");
+    if (kdirs.empty()) kdirs.push_back(rad_home_dirs(home).front() + "/kernels");
+    const int s = r.load_dirs(kdirs, hierarchy);
+    if (s < 0) return s;
+    g_aux_device = device;
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ the reference-kernel gate */
 
 /* An op is "on the reference" when no band in any domain offers a non-reference kernel
@@ -524,6 +558,10 @@ int rad_tools_declare(const LoadedPlugins& lp, const RadModelMeta& meta, const R
     }
 
     Builder b(r, meta, ctx);
+    if (lp.aux_device >= 0) {
+        b.set_aux(lp.aux_registry ? lp.aux_registry : &rad_aux_registry(), lp.aux_device);
+        b.set_aux_split(lp.aux_split);
+    }
     if (ref) b.set_reference(ref);
     if (sources) b.set_sources(sources);
     b.set_instances(instances);

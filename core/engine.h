@@ -486,6 +486,10 @@ private:
     /* This engine's share of the process plugin set (plugin/registry.h, Sharing): its device facts,
      * selection table and kernel instances. Made by load_plugins; plugins_.registry points at it. */
     std::unique_ptr<Registry> reg_;
+    /* Local: this engine's share of the process aux registry (rad_aux_registry), made when
+     * --aux-device is set; plugins_.aux_registry points at it. Holds the aux kernel instances
+     * this engine initialised, which the --aux-split auto redo and teardown release. */
+    std::unique_ptr<Registry> aux_reg_;
     /* This model's resolved plugin options (plugin/options.h): meta_.options points into them, so
      * they are kept as long as the engine. */
     std::shared_ptr<const ResolvedPluginOptions> plugin_options_;
@@ -1299,6 +1303,10 @@ private:
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is
      * checked against both. */
     int64_t  late_step_bytes_ = 0;
+    /* Local (--aux-split auto): the first declare runs without a split; plan() reads the budget it
+     * leaves, picks the split, and asks bring-up to declare and plan again (aux_redo_). */
+    bool     aux_auto_ = false;
+    bool     aux_redo_ = false;
     int64_t  late_lazy_bytes_ = 0;
     /* Host memory the step batch pins when serve() starts it (BatchBuilder::host_bytes): its
      * staging ring and media mirrors. Counted as still to be allocated wherever bring-up sizes a
@@ -1335,6 +1343,8 @@ private:
     /* --calib-corpus, replacing run_server: the corpus, loaded before declare so the plugin is told
      * its token count (RadBuildCtx::calib_tokens), submitted as plain prefill requests. */
     int  run_calib();
+    /* Local: a synthetic prefill and a few decoded tokens before the server listens (RADIANCE_WARMUP). */
+    void warm_up();
     std::unique_ptr<Kld> calib_;
     /* --kld-record beside --calib-dir: the KL corpus's tokens, which the plugins record over. */
     long long calib_tokens_ = 0;

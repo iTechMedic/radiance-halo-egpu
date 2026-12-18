@@ -52,6 +52,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+
 namespace rad {
 
 /* Writer-preferring per-card step/remap gate: concurrent TP=1 engines take shared locks and run
@@ -1225,6 +1226,7 @@ Engine::~Engine() {
     for (TableShare& t : table_shares_) table_share_close(&t);
     table_shares_.clear();
     if (reg_) reg_->close();
+    if (aux_reg_) aux_reg_->close();   /* local: this engine's aux kernel instances */
     if (slot_base_ >= 0) rad_engine_release(plugins_.arch_plugin, slot_base_, cfg_.tp);
 }
 
@@ -4321,7 +4323,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
          * Qwen3.8-Flash-Next at TP2 (two R9700, 12 GiB host pool) the span loses to one-interval
          * steps up to 12K tokens and wins from 18K, hence eight intervals. With every expert on
          * the card there is no such cost and every lone prefill spans. */
-        const int64_t span_auto = stage_rows > 0 && arena_span_rows_ > 0
+        /* Local: beside an aux device a span pays from its first spanned interval (the pieces
+         * overlap the two cards, qwen4exp step_auxpipe). */
+        const int64_t span_auto = stage_rows > 0 && arena_span_rows_ > 0 && cfg_.aux_device < 0
                                       ? 8 * std::max<int64_t>(geo_.checkpoint_interval, 0) : 0;
         /* --prefill-span-min N says it for the deployment: where the routed pass covers the whole
          * spanned step (--prefill-span-pass step) the span pays from the second interval on. */
