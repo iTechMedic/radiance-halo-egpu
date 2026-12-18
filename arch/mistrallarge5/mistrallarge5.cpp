@@ -72,6 +72,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -381,6 +382,9 @@ struct Model {
     NemoChonkDense::Wire dense_wire{};
     NemoChonkMoe::Config moe_cfg{};
     NemoChonkMoe::Wire   moe_wire{};
+    /* Local (aux split): the MTP head's own wire and config; its experts stay on the rank's card. */
+    NemoChonkMoe::Wire   mtp_moe_wire{};
+    NemoChonkMoe::Config mtp_moe_cfg{};
     NemoChonkFfnShape    moe_shape{};
     /* An int8 trunk (i8 codes, a scale per 128 or IQ8R's 256 of K), from the first dense FFN's w2;
      * a bf16 trunk sets Geom::w_bf16 instead. */
@@ -511,6 +515,20 @@ static int buffers(RadBuilder* b, Model& m) {
         m.moe_wire.in = m.act;
         m.moe_wire.out = m.y;
         RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, m.moe_cfg, &m.moe_wire));
+        /* Local (aux split): the trunk's wire sits partly in host memory and in the aux card's;
+         * the MTP head, whose experts stay on the rank's card, takes one of its own. */
+        m.mtp_moe_cfg = m.moe_cfg;
+        m.mtp_moe_cfg.aux_r = 0;
+        m.mtp_moe_wire = m.moe_wire;
+        if (m.moe_cfg.aux_r > 0 && m.want_mtp) {
+            m.mtp_moe_cfg.tag = ".mtp";
+            m.mtp_moe_wire = NemoChonkMoe::Wire{};
+            m.mtp_moe_wire.shortcut = m.route;
+            m.mtp_moe_wire.in = m.act;
+            m.mtp_moe_wire.out = m.y;
+            RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, m.mtp_moe_cfg,
+                                                    &m.mtp_moe_wire));
+        }
     }
     return RAD_OK;
 }
@@ -607,10 +625,10 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                                     m.mtp_sdsa_cfg));
     RAD_ARCH_TRY(m.mtp.declare_join(b));
     /* The head sums routed + shared itself (one stream, no wide write to do it). */
-    NemoChonkMoe::Config mc = m.moe_cfg;
+    NemoChonkMoe::Config mc = m.mtp_moe_cfg;
     mc.combine = true;
     mc.reduce_shared = true;
-    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, m.moe_wire,
+    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, m.mtp_moe_wire,
                                    Ml5Mtp::kPre));
     RAD_ARCH_TRY(m.mtp.declare_head(b));
     m.have_mtp = true;
@@ -686,6 +704,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * shared one over the ranks there too (WideWrite::red). */
     m.moe_cfg.combine = false;
     m.moe_cfg.reduce_shared = false;
+    /* Local (aux device, docs/AUX-DEVICE.md): the routed experts split between the rank's card
+     * and the aux card. `aux-split` N (RADIANCE_AUX_R_EXPERTS overrides it) keeps N experts a
+     * layer on the rank's card, an even count; 0 -- the sizing declare of `aux-split: auto`, or
+     * RADIANCE_AUX_MOE_OFF -- keeps them all there. */
+    m.moe_cfg.aux_r = 0;
+    if (s.n_moe && rad_aux_device(b) >= 0 && std::getenv("RADIANCE_AUX_MOE_OFF") == nullptr) {
+        const char* e = std::getenv("RADIANCE_AUX_R_EXPERTS");
+        const long long v = e ? std::atoll(e) : (long long)rad_aux_split(b);
+        if (v > 0 && world != 1) {
+            fprintf(stderr, "radiance: mistrallarge5: the aux split is served at one rank\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (v > 0) {
+            const long long hi = (long long)s.moe.experts - 4;
+            m.moe_cfg.aux_r = (v < hi ? v : hi) & ~3LL;
+            if (ctx->rank == 0 && !ctx->shape_probe)
+                fprintf(stderr, "radiance: mistrallarge5: aux split -- experts %lld..%lld of each "
+                                "layer on the rank's card, the rest on the aux device\n",
+                        (long long)s.moe.experts - (long long)m.moe_cfg.aux_r,
+                        (long long)s.moe.experts - 1);
+        }
+    }
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];

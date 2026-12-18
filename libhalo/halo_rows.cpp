@@ -248,8 +248,8 @@ static const RadConstraint cHcProject[] = {
  * `quant_act_i8` (same params, same first three operands), so switching activation format changes
  * only the op name. No `asum`: fp8 grids are symmetric. libref implements it (ref_quant.cpp), which
  * gives the block-scaled fp8 family an oracle (spec §17). */
-/* quant_act_fp8's, libr4d's positionally: `ue8m0` (power-of-two scales) is refused here; 0, the
- * default, is served. */
+/* quant_act_fp8's, libr4d's positionally: `ue8m0` (power-of-two scales) and the optional `live`
+ * row count are served at group 128 and 32, as there. */
 
 /* `givens_rotate` is ParoQuant's activation side for the 16-bit GEMMs. libref declared this
  * schema first (the loader refuses two that differ). The tables are the "givens" encoding's, as
@@ -1396,6 +1396,11 @@ static const RadConstraint cLoraShrinkWmmaQ[] = {
 static const RadConstraint cScaleRows[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
+/* NemoChonk's (mistrallarge5) clamped relu^2, bf16 rows (halo_relu2_clamped.hip). The entry point
+ * takes any n and row pitch (eight columns a thread where pitches and bases allow). */
+static const RadConstraint cRelu2Clamped[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
 /* The gated residual. `n <= 7552` and `hc <= 4` bound hc*n at 30208, inside the 30576 bf16
  * elements kernel A can hold the normed row in after its 4384 bytes of static planes in 64 KiB
  * (kHcLdsMaxHN); no device fallback exists for a wider stream (libref is host domain). 7552 is the
@@ -1731,6 +1736,9 @@ static const RadConstraint cGemmNtI8A8Rb32Tiled[] = {
 /* libhalo's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
     C_DIV("n", 4), C_EQ("group", HALO_FP8_BLOCK), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQuantActFp8G32[] = {
+    C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
 /* The rotated form needs n divisible by the group, not just by 4: a rotation block cannot
  * straddle the end of a row (a zero-padded ragged tail would mix real values and padding in one
@@ -4153,6 +4161,12 @@ ROW_DEV_NOTUNE("scale_rows_bf16", "scale_rows", "elem",
     "bf16 in and out, fp32 arithmetic",
     HALO_PRIO_ONLY, cScaleRows, halo_rad_scale_rows, nullptr, nullptr, nullptr, halo_shape_scale_rows),
 
+ROW_DEV_NOTUNE("relu2_clamped_bf16", "relu2_clamped", "elem",
+    "Mistral's clamped_relu2: max(limit tanh(x / limit), 0)^2, with `round` the clamp rounded to bf16 before the square (NemoChonk's routed experts), else one rounding (its shared expert and dense FFN)",
+    "any M and n, each operand at its own row pitch; eight columns a thread at 16-byte pitches and bases, else one; a flat grid-stride launch, so a routed step's 10 x tokens rows need no second form",
+    "bf16 in and out, f32 arithmetic (device tanhf: within one bf16 ulp of libref's)",
+    HALO_PRIO_ONLY, cRelu2Clamped, halo_rad_relu2_clamped, nullptr, nullptr, nullptr, halo_shape_relu2_clamped),
+
 ROW_DEV("router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
     "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup of the GEMM ranks -- and optionally the shared expert's one-column gate beside it",
     "M <= 64 and M*top_k <= 1024; n_expert <= 512, top_k <= min(n_expert, 32); K a multiple of 16 times the split the bf16 skinny GEMM's law picks",
@@ -4173,9 +4187,9 @@ ROW_DEV_NOTUNE("moe_scatter_inv_i32", "moe_scatter_inv", "moe",
 
 ROW_DEV_NOTUNE("moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
     "canonical MXFP4 experts decoded in packed words into exact FP8 WMMA tiles, scales folded per 32 values",
-    "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts",
+    "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, a_group 128 or 32",
     "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
-    HALO_PRIO_ONLY, cMoeMx, halo_rad_moe_mxfp4, nullptr, halo_rad_layout_moe_mxfp4, nullptr, halo_shape_moe_mxfp4),
+    HALO_PRIO_ONLY, cMoeMx, halo_rad_moe_mxfp4, nullptr, halo_rad_layout_moe_mxfp4, nullptr, halo_shape_moe_mxfp4_ag),
 
 ROW_DEV_NOTUNE("moe_gemm_fp8a8", "moe_gemm_q", "moe",
     "the grouped block-scaled fp8 GEMM: one contiguous range of expert-sorted rows a block, looping over the experts that range covers",
@@ -4266,6 +4280,12 @@ ROW_DEV_NOTUNE("quant_act_fp8", "quant_act_fp8", "quant",
     "n a multiple of 4 -- a lane owns four columns, so the store is one dword and the wave's is 128 contiguous bytes; group 128, which is the WEIGHT scale's block width and therefore a property of the checkpoint rather than a knob; a ragged last group is written zero-padded",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 128 columns)",
     HALO_PRIO_ONLY, cQuantActFp8, halo_rad_quant_act_fp8, nullptr, nullptr, nullptr, halo_shape_quant_act_fp8_op),
+
+ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
+    "per-(row, 32-column) symmetric E4M3 quantisation (mxfp8) of a bf16 activation",
+    "n a multiple of 32, group 32; supports ue8m0=1 for power-of-two ceil E8M0 scaling",
+    "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
+    HALO_PRIO_ONLY, cQuantActFp8G32, halo_rad_quant_act_fp8, nullptr, nullptr, nullptr, halo_shape_quant_act_fp8_g32),
 
 /* The rotated twin, for the four-bit expert weight only. At E4M3 a rotation is slightly worse
  * (four exponent bits already carry the outliers it removes); at four bits, sixteen levels spent

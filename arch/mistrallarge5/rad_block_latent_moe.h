@@ -92,6 +92,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <string>
 
 namespace rad {
 namespace arch {
@@ -277,6 +278,16 @@ struct NemoChonkMoe {
         /* Round the routed experts' clamp to bf16 before squaring (the reference, §3); off squares
          * in f32 like the shared expert. A parity knob. */
         bool    routed_round = true;
+        /* Local (aux device, docs/AUX-DEVICE.md): the routed experts split between the rank's
+         * card and an aux card of another architecture. `aux_r` > 0: the last `aux_r` experts of
+         * the window stay on the rank's card (MoeQ's partner instance, Wire::moe_r) and the
+         * others run on the aux card from pinned host memory; the router, the down and up
+         * projections, the norm and the shared expert stay on the rank's card. 0: no split.
+         * One rank only: the latent all-reduce is not issued beside an aux device. */
+        int64_t aux_r = 0;
+        /* A suffix for declare_wire's buffer names, so a second wire can be declared beside the
+         * first (the MTP head's, which keeps its experts on the rank's card under a split). */
+        const char* tag = "";
     };
     struct Wire {
         ActQ    shortcut{};    /* [max_tok, embd]   shortcut_moe_pre_norm's output; caller's */
@@ -292,6 +303,11 @@ struct NemoChonkMoe {
         /* The routed arm's planes (logits, ids, f32 ew, eoff, ecnt, sorted, egu, eff at group 32,
          * edn); its `h` and `route` are set at declare. */
         MoeQ::Wire moe{};
+        /* Local (aux split): the host copy of `lat`'s codes the aux card reads (MoeQ::Wire::hin),
+         * and the planes of the partner instance on the rank's card (sorted, eoff, ecnt, egu,
+         * eff, edn; it shares `moe`'s logits, ids and ew). Declared only with Config::aux_r. */
+        ActQ    lat_h{};
+        MoeQ::Wire moe_r{};
     };
 
     Geom              g{};
@@ -305,6 +321,7 @@ struct NemoChonkMoe {
     NormQuantPair     ln_nq{};
     NemoChonkRelu2Mlp shared{};
     MoeQ              moe{};
+    MoeQ              moe_r{};   /* local (aux split): the experts on the rank's card */
     rad_op            op_add = 0;
     /* all_reduce2 of the routed latent sum and the shared expert's partial, for steps of at most
      * `merged_rows` rows (0: none); taller steps take the two reductions on their own. */
@@ -325,6 +342,12 @@ struct NemoChonkMoe {
                             "%lld; asked for [%lld, %lld)\n",
                     (long long)s.experts, (long long)c.expert_base,
                     (long long)(c.expert_base + ne));
+            return RAD_E_INVAL;
+        }
+        if (c.aux_r < 0 || (c.aux_r > 0 && (c.aux_r % 2 || ne % 2 || c.aux_r > ne - 2))) {
+            fprintf(stderr, "radiance: mistrallarge5: the aux split keeps an even count of experts "
+                            "on each card; asked for %lld of %lld on the rank's\n",
+                    (long long)c.aux_r, (long long)ne);
             return RAD_E_INVAL;
         }
         return RAD_OK;
@@ -421,29 +444,82 @@ struct NemoChonkMoe {
         RAD_ARCH_TRY(w->ln.declare_qs(b, nm, g, "mistrallarge5_moe.latent_norm", s.latent));
         /* MXFP8 activations for the MXFP4 experts: per-32 E4M3 under E8M0 scales (§6.2's
          * activation rule is quant_act_fp8's ue8m0 form), with codes on any trunk. */
-        auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
+        auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows,
+                                int domain) {
             a.group = RAD_MX_GROUP;
             a.ue8m0 = true;
-            return a.declare_qs(b, nm, mistrallarge5_expert_geom(g, width), name, width, rows);
+            return a.declare_qs(b, nm, mistrallarge5_expert_geom(g, width), name, width, rows,
+                                false, true, RAD_SCALE_GROUP, domain);
         };
-        RAD_ARCH_TRY(decl_exp_act(w->lat, "mistrallarge5_moe.latent", s.latent, 0));
+        RAD_ARCH_TRY(decl_exp_act(w->lat, "mistrallarge5_moe.latent", s.latent, 0,
+                                  RAD_DOMAIN_DEVICE));
 
+        /* Local (aux split): the planes the aux card reads or writes sit in pinned host memory,
+         * which both cards address; the aux card never reads the rank's VRAM. */
+        const bool aux = c.aux_r > 0;
+        const int xdom = aux ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
         MoeQ::Wire& m = w->moe;
         m = MoeQ::Wire{};
-        m.logits = decl_b(b, nm.f("mistrallarge5_moe.logits"), RAD_F32, { T, s.experts });
-        m.ids = decl_b(b, nm.f("mistrallarge5_moe.ids"), RAD_I32, { T, s.top_k });
-        m.ew = decl_b(b, nm.f("mistrallarge5_moe.ew"), RAD_F32, { T, s.top_k });
-        m.eoff = decl_b(b, nm.f("mistrallarge5_moe.eoff"), RAD_I32, { ne + 1 });
-        m.ecnt = decl_b(b, nm.f("mistrallarge5_moe.ecnt"), RAD_I32, { ne }, RAD_BUF_PERSIST);
-        m.sorted = decl_b(b, nm.f("mistrallarge5_moe.sorted"), RAD_I32, { slots });
+        m.logits = decl_b(b, nm.f("mistrallarge5_moe.logits%s", c.tag), RAD_F32, { T, s.experts });
+        m.ids = decl_b(b, nm.f("mistrallarge5_moe.ids%s", c.tag), RAD_I32, { T, s.top_k });
+        m.ew = decl_b(b, nm.f("mistrallarge5_moe.ew%s", c.tag), RAD_F32, { T, s.top_k },
+                      RAD_BUF_TRANSIENT, xdom);
+        m.eoff = decl_b(b, nm.f("mistrallarge5_moe.eoff%s", c.tag), RAD_I32, { ne + 1 },
+                        RAD_BUF_TRANSIENT, xdom);
+        m.ecnt = decl_b(b, nm.f("mistrallarge5_moe.ecnt%s", c.tag), RAD_I32, { ne },
+                        RAD_BUF_PERSIST);
+        m.sorted = decl_b(b, nm.f("mistrallarge5_moe.sorted%s", c.tag), RAD_I32, { slots },
+                          RAD_BUF_TRANSIENT, xdom);
         /* Ungated: the first GEMM is expert_ff wide, not twice it. */
-        m.egu = decl_b(b, nm.f("mistrallarge5_moe.egu"), RAD_BF16, { slots, s.expert_ff });
-        m.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff"), RAD_BF16, { slots, s.expert_ff });
-        m.edn = decl_b(b, nm.f("mistrallarge5_moe.edn"), RAD_BF16, { slots, s.latent });
+        m.egu = decl_b(b, nm.f("mistrallarge5_moe.egu%s", c.tag), RAD_BF16,
+                       { slots, s.expert_ff }, RAD_BUF_TRANSIENT, xdom);
+        m.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff%s", c.tag), RAD_BF16,
+                         { slots, s.expert_ff }, RAD_BUF_TRANSIENT, xdom);
+        m.edn = decl_b(b, nm.f("mistrallarge5_moe.edn%s", c.tag), RAD_BF16, { slots, s.latent },
+                       RAD_BUF_TRANSIENT, xdom);
         if (!m.logits || !m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.egu ||
             !m.eff.x || !m.edn)
             return RAD_E_INVAL;
-        return decl_exp_act(m.eff, "mistrallarge5_moe.eff", s.expert_ff, slots);
+        {
+            /* The name is copied before the next nm.f() can move the pool. */
+            const std::string en = std::string("mistrallarge5_moe.eff") + c.tag;
+            RAD_ARCH_TRY(decl_exp_act(m.eff, en.c_str(), s.expert_ff, slots, xdom));
+        }
+        w->lat_h = ActQ{};
+        w->moe_r = MoeQ::Wire{};
+        if (!aux) return RAD_OK;
+
+        /* The expert planes only the aux card touches live in its own memory. */
+        for (rad_buf x : { m.egu, m.eff.x, m.eff.q, m.eff.s, m.edn })
+            if (x) RAD_ARCH_TRY(rad_buf_aux_local(b, x));
+        /* The aux card's partial latent sum, in host memory, and its copy in the rank's VRAM
+         * (MoeQ::Wire::moe_d; persistent: lane 1 writes it while lane 0 runs). */
+        m.moe = decl_b(b, nm.f("mistrallarge5_moe.aux_out%s", c.tag), RAD_BF16, { T, s.latent },
+                       RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+        m.moe_d = decl_b(b, nm.f("mistrallarge5_moe.aux_out_d%s", c.tag), RAD_BF16,
+                         { T, s.latent }, RAD_BUF_PERSIST);
+        if (!m.moe || !m.moe_d) return RAD_E_INVAL;
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.moe));
+        /* The host copy of the latent's MXFP8 codes, at the source's group (MoeQ::Wire::hin). */
+        {
+            const std::string hn = std::string("mistrallarge5_moe.latent_h") + c.tag;
+            RAD_ARCH_TRY(decl_exp_act(w->lat_h, hn.c_str(), s.latent, 0, RAD_DOMAIN_HOST));
+        }
+        /* The partner's own routing and expert planes, in the rank's VRAM. */
+        MoeQ::Wire& r = w->moe_r;
+        r.sorted = decl_b(b, nm.f("mistrallarge5_moe.sorted_r%s", c.tag), RAD_I32, { slots });
+        r.eoff = decl_b(b, nm.f("mistrallarge5_moe.eoff_r%s", c.tag), RAD_I32, { ne + 1 });
+        r.ecnt = decl_b(b, nm.f("mistrallarge5_moe.ecnt_r%s", c.tag), RAD_I32, { ne },
+                        RAD_BUF_PERSIST);
+        r.egu = decl_b(b, nm.f("mistrallarge5_moe.egu_r%s", c.tag), RAD_BF16,
+                       { slots, s.expert_ff });
+        r.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff_r%s", c.tag), RAD_BF16,
+                         { slots, s.expert_ff });
+        r.edn = decl_b(b, nm.f("mistrallarge5_moe.edn_r%s", c.tag), RAD_BF16,
+                       { slots, s.latent });
+        if (!r.sorted || !r.eoff || !r.ecnt || !r.egu || !r.eff.x || !r.edn) return RAD_E_INVAL;
+        const std::string rn = std::string("mistrallarge5_moe.eff_r") + c.tag;
+        return decl_exp_act(r.eff, rn.c_str(), s.expert_ff, slots, RAD_DOMAIN_DEVICE);
     }
 
     /* `pre`: the checkpoint's "layers.L", L the index of the mixer before the `E` (MoE tensors are
@@ -507,7 +583,54 @@ struct NemoChonkMoe {
         MoeQ::Wire mw = w.moe;
         mw.h = w.lat;
         mw.route = w.shortcut.x;
-        RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
+        moe.aux = false;
+        moe.rpart = nullptr;
+        moe_r = MoeQ{};
+        if (cfg.aux_r <= 0) {
+            RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
+        } else {
+            /* Local (aux split): `moe` holds the window's first experts on the aux card and
+             * routes; `moe_r` holds the last aux_r on the rank's card, reads that routing
+             * (Config::ext_router) and runs beside the aux card's. Each gathers its own partial
+             * latent sum -- the aux card's into Wire::moe, the partner's into lat.x -- and
+             * MoeQ's op_aux_add sums them (bf16 + bf16 through f32, one rounding: the rounding
+             * a two-rank latent all-reduce makes, not the one-card f32 sum's). */
+            if (g.world != 1 || !w.lat_h.q || !w.lat_h.s || !w.moe.moe || !w.moe_r.sorted) {
+                fprintf(stderr, "radiance: layer %d: the aux split is for one rank, over "
+                                "NemoChonkMoe::declare_wire's aux planes\n", l);
+                return RAD_E_UNSUPPORTED;
+            }
+            const int64_t ne = ms.cfg.n_expert, nb = ne - cfg.aux_r;
+            MoeQ::Src mi = ms;
+            mi.cfg.n_expert = nb;
+            mw.hin = w.lat_h;
+            moe.aux = true;
+            moe.rpart = &moe_r;
+            RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, mi, false, false));
+            MoeQ::Src mr = ms;
+            mr.router = nullptr;
+            mr.router_bias = nullptr;
+            mr.cfg.n_expert = cfg.aux_r;
+            mr.cfg.expert_base = ms.cfg.expert_base + nb;
+            mr.cfg.probed_expert = mr.cfg.expert_base;
+            mr.cfg.sigmoid_router = 0;
+            mr.cfg.router_k = 0;     /* no router of its own, so no router input */
+            mr.cfg.ext_router = 1;   /* routed by `moe` (Wire::ids, Wire::ew) */
+            MoeQ::Wire wr = mw;
+            wr.hin = ActQ{};         /* the rank's experts read the VRAM codes */
+            wr.moe = 0;
+            wr.moe_d = 0;
+            wr.sorted = w.moe_r.sorted; wr.eoff = w.moe_r.eoff; wr.ecnt = w.moe_r.ecnt;
+            wr.egu = w.moe_r.egu; wr.eff = w.moe_r.eff; wr.edn = w.moe_r.edn;
+            moe_r.aux_part = true;
+            /* Its counts land behind the aux instance's in that instance's buffer, so the
+             * routing report covers the window (MoeQ::route_report). */
+            moe_r.ecnt_table = w.moe.ecnt;
+            moe_r.ecnt_table_pitch = ne;
+            moe_r.ecnt_table_flat = true;
+            RAD_ARCH_TRY(moe_r.declare(b, nm, ge, l, wr, mr, false, false));
+            RAD_ARCH_TRY(moe.declare_split_combine(b));
+        }
         /* Both reductions in one collective at decode and verify heights: the shared expert's
          * partial goes out with the routed latent sum (one launch and one handshake for two).
          * At two ranks the junction already folds the shared reduction into its write, so this

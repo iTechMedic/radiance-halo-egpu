@@ -462,10 +462,22 @@ extern "C" int rad_lane1_window_begin(RadBuilder* b) {
     b->lane1_w0 = (int32_t)b->ops.size() + 1;
     return RAD_OK;
 }
-/* Local (aux device): the fakes run without one. */
-extern "C" int rad_aux_device(RadBuilder*) { return -1; }
-extern "C" int rad_aux_window(RadBuilder*, int) { return RAD_E_STATE; }
-extern "C" int rad_buf_aux_local(RadBuilder*, rad_buf) { return RAD_E_STATE; }
+/* Local (aux device): the fakes run without one, unless a test sets g_fake_aux; then the window
+ * is recorded as the op indices it opened and closed at, and lane 2 is accepted (rad_lane). */
+inline bool g_fake_aux = false;
+inline std::vector<std::pair<size_t, int>> g_fake_aux_windows;
+inline std::vector<rad_buf> g_fake_aux_local;
+extern "C" int rad_aux_device(RadBuilder*) { return g_fake_aux ? 1 : -1; }
+extern "C" int rad_aux_window(RadBuilder* b, int on) {
+    if (!g_fake_aux) return RAD_E_STATE;
+    g_fake_aux_windows.push_back({ b->ops.size(), on });
+    return RAD_OK;
+}
+extern "C" int rad_buf_aux_local(RadBuilder*, rad_buf buf) {
+    if (!g_fake_aux) return RAD_E_STATE;
+    g_fake_aux_local.push_back(buf);
+    return RAD_OK;
+}
 extern "C" int64_t rad_aux_split(RadBuilder*) { return 0; }
 extern "C" int rad_lane1_window_end(RadBuilder* b) {
     if (!b || b->lane1_w0 < 0 || b->lane1_w1 >= 0 || (int32_t)b->ops.size() < b->lane1_w0)
@@ -641,7 +653,7 @@ extern "C" int rad_issue(RadCtx* c, rad_op op, const RadOperand* opd, int n_opd,
 }
 /* The second lane, recorded: each issue's lane, and each join's position among the issues. */
 extern "C" int rad_lane(RadCtx* c, int lane) {
-    if (lane != 0 && lane != 1) return RAD_E_INVAL;
+    if (lane != 0 && lane != 1 && !(g_fake_aux && lane == 2)) return RAD_E_INVAL;
     c->lane = lane;
     return RAD_OK;
 }

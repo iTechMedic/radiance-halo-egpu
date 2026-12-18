@@ -810,6 +810,9 @@ struct MoeQ {
      * (route_report) covers both instances' slots: heat, --expert-stats and the file stager. */
     rad_buf ecnt_table = 0;
     int64_t ecnt_table_pitch = 0;
+    /* `ecnt_table` is one row -- the aux instance's own counts buffer, not the model's routing
+     * table -- and this instance's counts are a plain [n_expert] buffer too (mistrallarge5). */
+    bool    ecnt_table_flat = false;
     rad_op op_aux_add = 0;
     /* Whether a pass of `rows` takes the lane-1 copy of the aux output (Wire::moe_d): split, a
      * device copy declared, and wide enough that a DMA beats reading the rows over the link in
@@ -2868,10 +2871,11 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* Local (aux split, partner): this pass's counts into the routing table's row at this
      * instance's slots, on lane 0 (the scatter's stream, and the stream the report's flush and
      * the file stager's trigger read it on), ahead of this instance's expert ops. */
-    if (aux_part && ecnt_table && w.ecnt_pitch > 0 &&
+    if (aux_part && ecnt_table && (w.ecnt_pitch > 0 || ecnt_table_flat) &&
         c.expert_base + c.n_expert <= ecnt_table_pitch)
         (void)rad_memcpy_async((int32_t*)rad_buf_ptr(c_, ecnt_table) +
-                                   (int64_t)layer * ecnt_table_pitch + c.expert_base,
+                                   (ecnt_table_flat ? 0 : (int64_t)layer * ecnt_table_pitch) +
+                                   c.expert_base,
                                (const int32_t*)rad_buf_ptr(c_, w.ecnt) +
                                    (int64_t)layer * w.ecnt_pitch,
                                c.n_expert * (int64_t)sizeof(int32_t), rad_stream(c_));

@@ -311,6 +311,72 @@ TEST(mistrallarge5_moe_steps_in_declaration_order_and_lint_clean) {
         }
 }
 
+/* Local (aux split): the routed experts over two cards. The aux instance routes and holds the
+ * window's first experts (declared inside the aux window, over the host copy of the latent
+ * codes); the partner holds the last aux_r on the rank's card; the two partial sums are added. */
+TEST(mistrallarge5_moe_aux_split_declares_two_instances_and_steps) {
+    g_fake_aux = true;
+    g_fake_aux_windows.clear();
+    g_fake_aux_local.clear();
+    RadBuilder b;
+    nc_encs(b);
+    MoeRig r;
+    r.g = nc_geom();
+    REQUIRE_EQ(NemoChonkMoe::expert_window(r.s, 1, 0, &r.cfg), RAD_OK);
+    r.cfg.aux_r = 128;
+    r.cfg.combine = true;
+    REQUIRE_EQ(r.in.declare(&b, r.nm, r.g), RAD_OK);
+    r.w.shortcut = r.in.shortcut;
+    r.w.in = r.in.in;
+    r.w.out = r.in.out;
+    REQUIRE_EQ(NemoChonkMoe::declare_wire(&b, r.nm, r.g, r.s, r.cfg, &r.w), RAD_OK);
+    r.layers.resize(1);
+    const int rc = r.layers[0].declare(&b, r.nm, r.g, 1, r.s, r.cfg, r.w, r.nm.ckpt("layers.5"));
+    const std::vector<std::string> got = op_names(b);
+    fprintf(stderr, "    aux split declared: %s\n", join(got).c_str());
+    g_fake_aux = false;
+    REQUIRE_EQ(rc, RAD_OK);
+
+    /* Two routed arms: 384 experts on the aux card, 128 on the rank's. */
+    REQUIRE_EQ(count_op(b, "moe_gemm_q"), 4);
+    CHECK_EQ(pint(nth_op(b, "moe_gemm_q", 0), "n_expert"), 384);
+    CHECK_EQ(pint(nth_op(b, "moe_gemm_q", 1), "n_expert"), 384);
+    CHECK_EQ(pint(nth_op(b, "moe_gemm_q", 2), "n_expert"), 128);
+    CHECK_EQ(pint(nth_op(b, "moe_gemm_q", 3), "n_expert"), 128);
+    for (int i = 0; i < 4; ++i) CHECK_EQ(pint(nth_op(b, "moe_gemm_q", i), "a_group"), 32);
+    CHECK_EQ(count_op(b, "moe_gather"), 2);
+    CHECK_EQ(count_op(b, "moe_scatter"), 2);
+    CHECK_EQ(count_op(b, "router_sigmoid_topk"), 1);
+    /* The aux arm's first weight is expert 0's, the partner's is expert 384's. */
+    REQUIRE(!nth_op(b, "moe_gemm_q", 0)->w.empty() && !nth_op(b, "moe_gemm_q", 2)->w.empty());
+    CHECK(b.weights[(size_t)nth_op(b, "moe_gemm_q", 0)->w[0] - 1].name.find("exps.0.") != std::string::npos);
+    CHECK(b.weights[(size_t)nth_op(b, "moe_gemm_q", 2)->w[0] - 1].name.find("exps.384.") != std::string::npos);
+    /* One window, opened before the aux arm's first GEMM and closed before the partner's. */
+    REQUIRE_EQ((int)g_fake_aux_windows.size(), 2);
+    CHECK_EQ(g_fake_aux_windows[0].second, 1);
+    CHECK_EQ(g_fake_aux_windows[1].second, 0);
+    size_t i0 = 0, i2 = 0;
+    for (size_t i = 0, n = 0; i < b.ops.size(); ++i)
+        if (b.ops[i].op == "moe_gemm_q") { if (n == 0) i0 = i; if (n == 2) i2 = i; ++n; }
+    CHECK(g_fake_aux_windows[0].first <= i0);
+    CHECK(g_fake_aux_windows[1].first > i0);
+    CHECK(g_fake_aux_windows[1].first <= i2);
+    CHECK(!g_fake_aux_local.empty());
+
+    /* The step: every declared op issued once on a whole-step pass. */
+    g_fake_aux = true;
+    g_moe = &r;
+    auto k = kit(b, {}, { 64 });
+    auto v = run_passes(b, moe_step, { k.get() });
+    g_fake_aux = false;
+    const std::vector<std::string> issued = issued_ops(b, *v[0]);
+    fprintf(stderr, "    aux split issued: %s\n", join(issued).c_str());
+    CHECK_EQ(count_issued(issued, "moe_gemm_q"), 4);
+    CHECK_EQ(count_issued(issued, "moe_gather"), 2);
+    CHECK_EQ(count_issued(issued, "relu2_clamped"), 3);   /* two routed arms and the shared */
+    CHECK_EQ(issued.size(), got.size());
+}
+
 TEST(mistrallarge5_moe_expert_window_and_latent_reduce_before_the_norm) {
     for (int world : { 2, 4, 8 })
         for (int rank : { 0, world - 1 }) {

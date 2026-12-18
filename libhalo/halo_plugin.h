@@ -722,6 +722,8 @@ int     halo_rad_moe_gemm_bf16      (const RadArgs*, RadStream);
 int64_t halo_rad_moe_gemm_bf16_scratch(const RadArgs*);
 int     halo_rad_moe_gather         (const RadArgs*, RadStream);
 int     halo_rad_scale_rows         (const RadArgs*, RadStream);
+/* halo_relu2_clamped.hip: NemoChonk's (mistrallarge5) clamped relu^2 on bf16 rows. */
+int     halo_rad_relu2_clamped      (const RadArgs*, RadStream);
 int64_t halo_rad_moe_gather_scratch (const RadArgs*);
 
 /* -- quantisation, norms and the fusions (halo_*quant*.hip, halo_qk_norm_rope_gate.hip) -- */
@@ -1096,6 +1098,8 @@ int halo_shape_kda_update(const RadParam*, int, int, RadOpdDesc*);
 int halo_shape_ssd_update(const RadParam*, int, int, RadOpdDesc*);
 int halo_shape_router_sigmoid_group_topk(const RadParam*, int, int, RadOpdDesc*);
 int halo_shape_moe_mxfp4(const RadParam*, int, int, RadOpdDesc*);
+/* ...with the activation scale at `a_group` 128 or 32 (halo_shapes.cpp), the row's hook. */
+int halo_shape_moe_mxfp4_ag(const RadParam*, int, int, RadOpdDesc*);
 int halo_shape_mhc_post(const RadParam*, int, int, RadOpdDesc*);
 int halo_shape_mhc_contract(const RadParam*, int, int, RadOpdDesc*);
 int halo_shape_mtp_enter      (const RadParam*, int, int operand, RadOpdDesc*);
@@ -1179,6 +1183,8 @@ int halo_shape_gdn_gated_norm_had_quant_i8(const RadParam*, int, int operand,
                                           RadOpdDesc*);
 int halo_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_quant_act_fp8_op   (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_quant_act_fp8_g32  (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_relu2_clamped      (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_rmsnorm_quant_fp8  (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_gated_quant_fp8    (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);

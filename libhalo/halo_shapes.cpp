@@ -14,6 +14,39 @@
 
 #include "rad_gpu_shapes.h"
 
+/* moe_gemm_mxfp4a8 with the activation scale per `a_group` of K, 128 or 32 (MXFP8 codes): the
+ * shared description states the scale grid at 128 outside libr4d, so the grid is restated here
+ * for the row libhalo serves at both. */
+extern "C" int halo_shape_moe_mxfp4_ag(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t ag = rad_param_geti(p, n_p, "a_group", 128);
+    if (ag != 128 && ag != 32) return RAD_E_UNSUPPORTED;
+    const int rc = halo_shape_moe_mxfp4(p, n_p, operand, out);
+    if (rc != RAD_OK || operand != 1 || ag == 128) return rc;
+    const int64_t K = pi(p, n_p, "K");
+    const int64_t nk = std::max(K, (int64_t)rad_param_geti(p, n_p, "K_odd", K));
+    if (out->rank != 2 || nk / ag <= 0) return RAD_E_UNSUPPORTED;
+    out->shape[1] = nk / ag;
+    return RAD_OK;
+}
+
+/* quant_act_fp8 at group 32 (quant_act_fp8_g32): the shared description declines every group but
+ * 128 outside libr4d. The same four operands, the scale per 32 columns; `live` is not passed. */
+extern "C" int halo_shape_quant_act_fp8_g32(const RadParam* p, int n_p, int operand,
+                                            RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", HALO_FP8_BLOCK);
+    if (g != 32) return halo_shape_quant_act_fp8_op(p, n_p, operand, out);
+    const uint32_t D = dt_act(p, n_p, "dtype");   /* the input's width; the output is E4M3 */
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd((uint32_t)RAD_F8E4M3, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+        opd_none(),
+    };
+    RAD_SHAPE_PICK(l);
+}
+
 /* plane_copy: src, ref and dst at [M, n] (dst may be one plane of a larger buffer at issue). */
 extern "C" int halo_shape_plane_copy(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");

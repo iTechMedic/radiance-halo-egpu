@@ -4,8 +4,9 @@
 // The stored weight is the canonical one: an e2m1 code per nibble along K (element 2i in the low
 // nibble of byte i), one E8M0 exponent byte per 32 values, both in their source layout -- stacked,
 // or as a table of per-expert pointers (stride[0] == 0, experts live in VRAM and, at `pooled`, in
-// host-mapped memory). The activation is E4M3 with an f32 scale per (row, 128 of K), the output
-// bf16, and `sorted`/`offset` are moe_scatter's routing.
+// host-mapped memory). The activation is E4M3 with an f32 scale per (row, 128 of K) -- per (row,
+// 32 of K) at `a_group` 32, MXFP8 codes, where each 32-value group folds its own scale -- the
+// output bf16, and `sorted`/`offset` are moe_scatter's routing.
 //
 // libr4d decodes each code into an exact E4M3 byte and runs the fp8 WMMA, whose product is exact
 // and whose 32-group sums it folds `sa * e8m0` into. gfx1151 has no fp8 matrix instruction (see
@@ -57,6 +58,7 @@ struct MxMeta {
     int wrow[2], srow[2], n[2], k[2];
     long ar, asr, yr;
     int T, Arows, N, K, experts, topk, sorted_a, parts;
+    int ag32;   /* the activation's scale per 32 of K (`a_group` 32, MXFP8) instead of per 128 */
 };
 
 /* An expert's weight or exponent plane: a table entry (stride[0] == 0, the shipped form) or its
@@ -201,7 +203,8 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
             }
         }
         const uint8_t* ap = ar >= 0 ? aq + (long)ar * m.ar : nullptr;
-        /* The activation scale of each of the eight rows this lane accumulates, per 128 of K. */
+        /* The activation row of each of the eight rows this lane accumulates (its scale is read
+         * per 128 of K below, or per 32 inside the group loop at `a_group` 32). */
         int asrow[8];
 #pragma unroll
         for (int ee = 0; ee < 8; ++ee) {
@@ -227,7 +230,7 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
             float act[8];
 #pragma unroll
             for (int ee = 0; ee < 8; ++ee)
-                act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + kb / 128] : 1.f;
+                act[ee] = asrow[ee] >= 0 && !m.ag32 ? as[(long)asrow[ee] * m.asr + kb / 128] : 1.f;
             unsigned exps = 0x7f7f7f7fu;
             __builtin_memcpy(&exps, srow + kb / 32, 4);
             float amax = 0.f;
@@ -235,6 +238,16 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
             for (int ee = 0; ee < 8; ++ee) amax = max(amax, act[ee]);
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
+                /* `a_group` 32: this group's own activation scale, and the fold's gate on it. */
+                if (m.ag32) {
+                    amax = 0.f;
+#pragma unroll
+                    for (int ee = 0; ee < 8; ++ee) {
+                        act[ee] = asrow[ee] >= 0
+                                      ? as[(long)asrow[ee] * m.asr + kb / 32 + g] : 1.f;
+                        amax = max(amax, act[ee]);
+                    }
+                }
                 /* The fragments of the group's two 16-wide k steps, and its codes. */
                 uint32_t fa[2][8], fw[2][8];
 #pragma unroll
@@ -350,12 +363,17 @@ int mx_body(const RadArgs* a, RadStream stream) {
     }
     m.N = (int)std::max(nn[0], nn[1]);
     m.K = (int)std::max(kk[0], kk[1]);
+    /* `a_group`: the activation scale's block along K, 128 (the default) or 32 (MXFP8 codes,
+     * NemoChonk's routed experts), as libr4d's row. */
+    const long ag = halo_geti_or(a, "a_group", MX_AS_GROUP);
+    if (ag != MX_AS_GROUP && ag != 32) return HALO_NO(RAD_E_SHAPE);
+    m.ag32 = ag == 32 ? 1 : 0;
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
         sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
         return HALO_NO(RAD_E_DTYPE);
     if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
         aq->stride[0] < m.K || as->rank != 2 || as->shape[0] != aq->shape[0] ||
-        as->shape[1] != m.K / 128 || as->stride[1] != 1 || as->stride[0] < m.K / 128 ||
+        as->shape[1] != m.K / ag || as->stride[1] != 1 || as->stride[0] < m.K / ag ||
         y->rank != 2 || y->shape[0] < 1 || y->shape[0] > INT_MAX || y->shape[1] != m.N ||
         y->stride[1] != 1 || y->stride[0] < m.N || sorted->rank != 1 || sorted->stride[0] != 1 ||
         sorted->shape[0] < y->shape[0] || off->rank != 1 || off->stride[0] != 1 ||
