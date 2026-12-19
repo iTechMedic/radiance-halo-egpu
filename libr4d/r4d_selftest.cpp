@@ -22691,6 +22691,178 @@ static void mx_experts_check(const Plugin& pl, int M, int parts, bool pooled, co
     for (void* p : pinned) hip_ck(hipHostFree(p), "hipHostFree", __LINE__);
 }
 
+/* --perfmxmoe NE T LIVE [iters]: moe_gemm_mxfp4a8 at NemoChonk-Nano's two expert shapes (w1
+ * 4096 x 768 on token rows, w2 768 x 4096 on sorted rows; MXFP8 activations, a scale a 32 of K)
+ * as a step of a split layer sees it: NE experts, LIVE live rows, the other T - LIVE sorted slots
+ * dropped (-1). Up to NE live rows take an expert each (a decode step), the experts changing
+ * every launch so the weights stream from DRAM; more are dealt over all the experts (a prefill
+ * chunk). Timing only. */
+/* The routed experts' gated quantiser as the aux chain runs it between the two GEMMs: T rows of
+ * 4096 bf16 to MXFP8 codes and per-32 power-of-two scales, the first LIVE of them live. */
+static void mx_quant_perf(const Plugin& pl, int T0, int LIVE, int iters) {
+    const RadKernelInfo* r = find(pl, "quant_act_fp8_g32");
+    if (!r) { std::printf("--perfmxmoe: row quant_act_fp8_g32 absent\n"); return; }
+    dfree_all();
+    const int64_t M = T0, n = 4096, ng = n / 32;
+    std::vector<uint16_t> x((size_t)M * (size_t)n);
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i) % 2001) - 1000) / 97);
+    void* d_x = dput(x);
+    void* d_q = dalloc((size_t)M * (size_t)n), *d_s = dalloc((size_t)M * (size_t)ng * 4);
+    void* d_live = dput(std::vector<int32_t>{ (int32_t)LIVE });
+    if (!d_x || !d_q || !d_s || !d_live) { std::printf("--perfmxmoe: hipMalloc failed\n"); return; }
+    std::vector<RadTensor> ts = { T(d_x, RAD_BF16, { M, n }), T(d_q, RAD_F8E4M3, { M, n }),
+        T(d_s, RAD_F32, { M, ng }), T(d_live, RAD_I32, { 1 }) };
+    std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("group", 32), PS("dtype", "bf16"), PI("ue8m0", 1) };
+    RadArgs a = make_args(ts, ps);
+    const int rc = r->launch(&a, nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { std::printf("  quant_act_fp8_g32 rc=%d\n", rc); return; }
+    const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+    std::printf("  quant_act_fp8_g32 n=4096 T=%d live=%d  %8.1f us   %6.1f GB/s read+written\n", T0, LIVE, us,
+                (double)LIVE * (n * 2 + n + ng * 4) / (us * 1e3));
+}
+
+static void mx_moe_perf(const Plugin& pl, int NE, int T0, int LIVE, int iters) {
+    const int top = 10, VAR = 16;
+    if (NE < 2 || T0 < top || T0 % top || LIVE < 1 || LIVE > T0) {
+        std::printf("--perfmxmoe: NE >= 2, T a multiple of 10, 1 <= LIVE <= T\n");
+        return;
+    }
+    if (std::getenv("HALO_PERF_QUANT")) { mx_quant_perf(pl, T0, LIVE, iters); return; }
+    const RadKernelInfo* row = find(pl, "moe_gemm_mxfp4a8");
+    if (!row) { std::printf("--perfmxmoe: row moe_gemm_mxfp4a8 absent\n"); return; }
+    const int M = T0 / top;
+    for (int shape = 0; shape < 2; ++shape) {
+        dfree_all();
+        const int N = shape ? 768 : 4096, K = shape ? 4096 : 768;
+        const bool sorted_a = shape == 1;
+        const int AR = sorted_a ? T0 : M, ag = 32;
+        std::vector<uint8_t> av((size_t)AR * K);
+        std::vector<float> asc((size_t)AR * (K / ag));
+        for (int r = 0; r < AR; ++r) {
+            for (int k = 0; k < K; ++k)
+                av[(size_t)r * K + k] = rad_f32_to_fp8e4m3((float)((int)(st_mix32(r * K + k) % 33) - 16) / 4);
+            for (int g = 0; g < K / ag; ++g) asc[(size_t)r * (K / ag) + g] = 0.003f * (1 + (r + g) % 5);
+        }
+        std::vector<void*> dw[2], ds[2];
+        std::vector<uint8_t> wbuf((size_t)N * K / 2), sbuf((size_t)N * K / 32);
+        bool mem = true;
+        /* HALO_PERF_HOSTW: the expert planes in pinned host memory, as the aux device reads them
+         * in the server (1: hipHostMalloc; 2: private huge-page-advised memory, registered). */
+        const char* hw_e = std::getenv("HALO_PERF_HOSTW");
+        const int hostw = hw_e ? std::atoi(hw_e) : 0;
+        char* hbase = nullptr;
+        size_t hoff = 0;
+        const size_t hstride = (wbuf.size() + sbuf.size() + 4095) & ~(size_t)4095;
+        if (hostw) {
+            const size_t len = (hstride * (size_t)NE + ((size_t)2 << 20) - 1) & ~(((size_t)2 << 20) - 1);
+            if (hostw == 1) {
+                void* hp = nullptr;
+                if (hipHostMalloc(&hp, len, 0) == hipSuccess) hbase = (char*)hp;
+            } else {
+                void* m = ::mmap(nullptr, len + ((size_t)2 << 20), PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (m != MAP_FAILED) {
+                    char* at = (char*)(((uintptr_t)m + ((uintptr_t)2 << 20) - 1) & ~(((uintptr_t)2 << 20) - 1));
+                    ::madvise(at, len, MADV_HUGEPAGE);
+                    std::memset(at, 0, len);
+                    if (hipHostRegister(at, len, 0) == hipSuccess) hbase = at;
+                }
+            }
+            if (!hbase) { std::printf("--perfmxmoe: no pinned host memory\n"); return; }
+        }
+        for (int e = 0; e < NE && mem; ++e) {
+            for (size_t i = 0; i < wbuf.size(); ++i) wbuf[i] = (uint8_t)st_mix32((uint32_t)(i + e * 1879));
+            for (size_t i = 0; i < sbuf.size(); ++i) sbuf[i] = (uint8_t)(122 + st_mix32((uint32_t)(i + e * 271)) % 8);
+            void* w = nullptr, *sc = nullptr;
+            if (hostw) {
+                w = hbase + hoff;
+                sc = hbase + hoff + wbuf.size();
+                std::memcpy(w, wbuf.data(), wbuf.size());
+                std::memcpy(sc, sbuf.data(), sbuf.size());
+                hoff += hstride;
+            } else {
+                w = dput(wbuf);
+                sc = dput(sbuf);
+            }
+            mem = w && sc;
+            dw[e & 1].push_back(w);
+            ds[e & 1].push_back(sc);
+        }
+        if (!mem) { std::printf("--perfmxmoe: hipMalloc failed\n"); return; }
+        /* VAR routings: LIVE experts spread over the table, a different set each. */
+        std::vector<void*> d_sorted(VAR), d_off(VAR);
+        for (int v = 0; v < VAR; ++v) {
+            std::vector<int> live((size_t)NE, 0);
+            int placed = 0;
+            for (uint32_t i = 0; placed < LIVE; ++i) {
+                const int e = (int)(st_mix32(i * 2654435761u + (uint32_t)v * 97u + 13u) % (uint32_t)NE);
+                if (LIVE > NE || !live[(size_t)e]) { ++live[(size_t)e]; ++placed; }
+            }
+            std::vector<int> sorted((size_t)T0, -1), offsets((size_t)NE + 1, 0);
+            int next = 0;
+            for (int e = 0; e < NE; ++e) {
+                offsets[(size_t)e] = next;
+                for (int q = 0; q < live[(size_t)e]; ++q, ++next)
+                    sorted[(size_t)next] = (int)(((int64_t)next * 7 + v) % T0);
+            }
+            offsets[(size_t)NE] = next;
+            d_sorted[(size_t)v] = dput(sorted);
+            d_off[(size_t)v] = dput(offsets);
+        }
+        void* d_a = dput(av), *d_s = dput(asc);
+        void* d_w0 = dput(dw[0]), *d_s0 = dput(ds[0]), *d_w1 = dput(dw[1]), *d_s1 = dput(ds[1]);
+        void* d_y = dalloc((size_t)T0 * N * 2);
+        if (!d_a || !d_s || !d_w0 || !d_s0 || !d_w1 || !d_s1 || !d_y) { std::printf("--perfmxmoe: hipMalloc failed\n"); return; }
+        std::vector<RadTensor> ts = { T(d_a, RAD_F8E4M3, { AR, K }), T(d_s, RAD_F32, { AR, K / ag }),
+            T(d_w0, RAD_FP4E2M1, { (NE + 1) / 2, N, K }), T(d_s0, RAD_E8M0, { (NE + 1) / 2, N, K / 32 }),
+            T(d_sorted[0], RAD_I32, { T0 }), T(d_off[0], RAD_I32, { NE + 1 }),
+            T(d_w1, RAD_FP4E2M1, { NE / 2, N, K }), T(d_s1, RAD_E8M0, { NE / 2, N, K / 32 }),
+            T(d_y, RAD_BF16, { T0, N }) };
+        for (int i : { 2, 3, 6, 7 }) ts[(size_t)i].stride[0] = 0;
+        std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("N_odd", N), PI("K_odd", K),
+            PI("n_expert", NE), PI("top_k", top), PI("parts", 1), PI("group", 128),
+            PS("a_order", sorted_a ? "sorted" : "token"), PS("dtype", "mxfp4a8"), PI("a_group", ag) };
+        RadArgs a = make_args(ts, ps);
+        const int rc = row->launch(&a, nullptr);
+        if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+            std::printf("  N=%d K=%d rc=%d (shape not served)\n", N, K, rc);
+            continue;
+        }
+        /* HALO_PERF_GAP_US: each launch alone, waited for, then the card idle that long -- the
+         * server's decode cadence -- timed on the host clock (median). */
+        const char* gap_e = std::getenv("HALO_PERF_GAP_US");
+        double us = 0.0;
+        if (gap_e) {
+            const int gap = std::atoi(gap_e);
+            std::vector<double> tt((size_t)iters);
+            for (int i = 0; i < iters; ++i) {
+                ts[4].data = d_sorted[(size_t)(i % VAR)];
+                ts[5].data = d_off[(size_t)(i % VAR)];
+                const auto t0 = std::chrono::steady_clock::now();
+                row->launch(&a, nullptr);
+                (void)st_stream_sync(nullptr);
+                tt[(size_t)i] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                if (gap > 0) {
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(gap);
+                    while (std::chrono::steady_clock::now() < until) {}
+                }
+            }
+            std::sort(tt.begin(), tt.end());
+            us = tt[tt.size() / 2];
+            std::printf("  (per launch, gap %d us: min %.1f median %.1f p90 %.1f us)\n", gap, tt[0], us, tt[tt.size() * 9 / 10]);
+        } else
+        us = st_time_us([&](int i) {
+            ts[4].data = d_sorted[(size_t)(i % VAR)];
+            ts[5].data = d_off[(size_t)(i % VAR)];
+            row->launch(&a, nullptr);
+        }, iters, nullptr);
+        std::printf("  moe_gemm_mxfp4a8 N=%-4d K=%-4d experts=%d T=%d live=%d  %8.1f us   %6.1f GB/s  %6.2f TMAC/s\n",
+                    N, K, NE, T0, LIVE, us, (double)std::min(LIVE, NE) * ((double)N * K / 2 + (double)N * K / 32) / (us * 1e3),
+                    (double)LIVE * N * K / (us * 1e6));
+    }
+}
+
 /* ================================================================== NemoChonk's elementwise ops
  *
  * relu2_clamped_bf16, wres_read_bf16 and wres_write_bf16 (r4d_nemochonk_elem_bf16.hip) against
@@ -42446,7 +42618,7 @@ int main(int argc, char** argv) {
     const char* path = nullptr;
     long long perf_n = 0, perf_k = 0, perf_m = 0;
     int perf_it = 50, perf_w2 = 0, perf_w4 = 0, perf_bf = 0, perf_w8 = 0, perf_f32 = 0,
-        perf_q = 0, perf_mx = 0, perf_wpa = 0, perf_vocab = 0, perf_iqr = 0;
+        perf_q = 0, perf_mx = 0, perf_mxmoe = 0, perf_wpa = 0, perf_vocab = 0, perf_iqr = 0;
     const char* vocab_spec = nullptr;
     long long perf_pb1 = 0;
     long long sop_m = 0, sop_k = 0;
@@ -42545,6 +42717,8 @@ int main(int argc, char** argv) {
             perf_m = std::strtoll(argv[++i], nullptr, 0);
             perf_iqr = (int)std::strtol(argv[++i], nullptr, 0);
             opt_int(i, perf_it);
+        } else if (!std::strcmp(argv[i], "--perfmxmoe")) {
+            if (!parse_nkm(i, perf_mxmoe)) { usage(); return 2; }
         } else if (!std::strcmp(argv[i], "--perfmxd")) {
             if (!parse_nkm(i, perf_mx)) { usage(); return 2; }
         } else if (!std::strcmp(argv[i], "--perfbf16")) {
@@ -42910,6 +43084,7 @@ int main(int argc, char** argv) {
         else if (perf_wpa)   wpa_perf(pl, perf_n, perf_k, perf_m, perf_it, perf_pb1);
         else if (perf_iqr)   iqr_perf(pl, perf_n, perf_k, perf_m, perf_iqr, perf_it);
         else if (perf_mx)    mx_perf(pl, perf_n, perf_k, perf_m, perf_it);
+        else if (perf_mxmoe) mx_moe_perf(pl, (int)perf_n, (int)perf_k, (int)perf_m, perf_it);
         else if (perf_bf)    bf16_perf(pl, perf_n, perf_k, perf_m, perf_it);
         else if (perf_w4)    w5a16_perf(pl, 4, perf_m, perf_n, perf_k, perf_it,
                                         perf_w4 == 2 ? RAD_BF16 : RAD_F16);
