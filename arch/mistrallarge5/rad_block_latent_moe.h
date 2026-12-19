@@ -434,6 +434,10 @@ struct NemoChonkMoe {
         const int64_t T = g.max_tok, slots = pass_rows(g, c) * s.top_k, ne = local_experts(s, c);
         int64_t sffw = 0;
         RAD_ARCH_TRY(mistrallarge5_ff_share(g, s.shared_ff, &sffw));
+        /* Local: a tagged wire (Config::tag) is a second set of routed planes beside a first
+         * wire, whose shared and latent scratch the caller copied into `*w`. */
+        const bool own = !c.tag[0];
+        if (own) {
         w->sup = decl_b(b, nm.f("mistrallarge5_moe.shared_up"), RAD_BF16, { T, sffw });
         w->sff.x = decl_b(b, nm.f("mistrallarge5_moe.shared_ff"), RAD_BF16, { T, sffw });
         w->sout = decl_b(b, nm.f("mistrallarge5_moe.shared_out"), RAD_BF16, { T, s.embd });
@@ -442,6 +446,8 @@ struct NemoChonkMoe {
         if (!w->sup || !w->sff.x || !w->sout || !w->lat.x || !w->ln.x) return RAD_E_INVAL;
         RAD_ARCH_TRY(w->sff.declare_qs(b, nm, g, "mistrallarge5_moe.shared_ff", sffw));
         RAD_ARCH_TRY(w->ln.declare_qs(b, nm, g, "mistrallarge5_moe.latent_norm", s.latent));
+        } else if (!w->sup || !w->sff.x || !w->sout || !w->lat.x || !w->lat.q || !w->ln.x)
+            return RAD_E_INVAL;
         /* MXFP8 activations for the MXFP4 experts: per-32 E4M3 under E8M0 scales (§6.2's
          * activation rule is quant_act_fp8's ue8m0 form), with codes on any trunk. */
         auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows,
@@ -451,8 +457,9 @@ struct NemoChonkMoe {
             return a.declare_qs(b, nm, mistrallarge5_expert_geom(g, width), name, width, rows,
                                 false, true, RAD_SCALE_GROUP, domain);
         };
-        RAD_ARCH_TRY(decl_exp_act(w->lat, "mistrallarge5_moe.latent", s.latent, 0,
-                                  RAD_DOMAIN_DEVICE));
+        if (own)
+            RAD_ARCH_TRY(decl_exp_act(w->lat, "mistrallarge5_moe.latent", s.latent, 0,
+                                      RAD_DOMAIN_DEVICE));
 
         /* Local (aux split): the planes the aux card reads or writes sit in pinned host memory,
          * which both cards address; the aux card never reads the rank's VRAM. */

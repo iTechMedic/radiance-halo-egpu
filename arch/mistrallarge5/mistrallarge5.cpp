@@ -522,10 +522,7 @@ static int buffers(RadBuilder* b, Model& m) {
         m.mtp_moe_wire = m.moe_wire;
         if (m.moe_cfg.aux_r > 0 && m.want_mtp) {
             m.mtp_moe_cfg.tag = ".mtp";
-            m.mtp_moe_wire = NemoChonkMoe::Wire{};
-            m.mtp_moe_wire.shortcut = m.route;
-            m.mtp_moe_wire.in = m.act;
-            m.mtp_moe_wire.out = m.y;
+            /* The shared and latent scratch are the trunk wire's; the routed planes are new. */
             RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, m.mtp_moe_cfg,
                                                     &m.mtp_moe_wire));
         }
