@@ -1168,6 +1168,17 @@ int rad_aux_adapt_weights(RadCtx* c, rad_weight aux_w, rad_weight rank_w);
 int rad_aux_adapt_rows(RadCtx* c, rad_weight w, int64_t i, int64_t j);
 int rad_aux_adapt_commit(RadCtx* c);
 
+/* Local (aux split; docs/AUX-DEVICE.md, "The tiled order"). The aux card's copy of `n` expert
+ * planes -- each `rows` rows of `row_bytes`, in pinned host memory, stored as the container has
+ * them -- is rewritten in the tiled order: sixteen rows interleaved `piece` bytes at a time, byte
+ * b of row r at (b / piece) * 16 * piece + (r % 16) * piece + b % piece of the sixteen-row group
+ * r / 16. The kernel that reads them is told by its own parameter (moe_gemm_q's `w_tiled`); the
+ * core only moves the bytes, once a weight, waiting for the cards first, and from then on
+ * rad_aux_adapt_weights translates the plane on its way to and from the rank's card, where the
+ * source order stays. Returns the planes rewritten by this call, or a negative status. */
+int rad_aux_tile(RadCtx* c, const rad_weight* aux_ws, int n, int64_t rows, int64_t row_bytes,
+                 int piece);
+
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */
 void* rad_weight_ptr(RadCtx* c, rad_weight w);

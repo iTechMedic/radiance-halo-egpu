@@ -31,13 +31,16 @@
 // mx_exact8) is summed in F32 software instead, which reproduces the reference's exact zero.
 //
 // Two kernels serve the band. A pass of about a row an expert (a decode step) takes
-// mx_moe_row_kernel, a block a sorted row. Past it a block is four waves over 64 output columns,
-// a wave one 16x16 WMMA tile, and the row tiles are cut from each expert's run, sixteen rows
-// from its first: an expert's weights are then read once a sixteen of its rows, not once a
-// sixteen-row window its run happens to straddle. Block b owns the tiles whose first row falls
-// in its sixteen sorted rows (mx_moe_kernel says which those are); each row belongs to exactly
-// one tile of one run, so it is written exactly once, zero when it is a dropped slot or a column
-// past its class's width in this part.
+// mx_moe_row_kernel, a block a sorted row. Past it a block is four waves, a wave four 16x16 WMMA
+// tiles side by side -- 64 output columns -- and the row tiles are cut from each expert's run,
+// sixteen rows from its first: an expert's weights are then read once a sixteen of its rows, not
+// once a sixteen-row window its run happens to straddle. Block b owns the tiles whose first row
+// falls in its sixteen sorted rows (mx_moe_kernel says which those are, and why a wave is that
+// wide); each row belongs to exactly one tile of one run, so it is written exactly once, zero
+// when it is a dropped slot or a column past its class's width in this part.
+//
+// `w_tiled`: the experts' planes are in the tiled order (mx_tiled), which the host puts them in
+// for a card that reads them from memory it shares with the CPU (rad_aux_tile).
 //
 // An expert is entry e/2 of the table for its parity (`w` for even experts, `w_odd` for odd), N/K
 // differ by parity through N_odd/K_odd, and with `parts` > 1 output column n is column
@@ -64,12 +67,25 @@ struct MxMeta {
     int T, Arows, N, K, experts, topk, sorted_a, parts;
     int rw_kbs;   /* mx_moe_row_kernel: 128-blocks of K a wave */
     int ag32;   /* the activation's scale per 32 of K (`a_group` 32, MXFP8) instead of per 128 */
+    int wtile;  /* the weight and exponent planes in the tiled order (mx_tiled) */
 };
 
 /* An expert's weight or exponent plane: a table entry (stride[0] == 0, the shipped form) or its
  * slab of one stacked plane. */
 __device__ __forceinline__ const uint8_t* mx_entry(const void* base, long step, int e) {
     return step ? (const uint8_t*)base + (long)e * step : ((const uint8_t* const*)base)[e];
+}
+
+/* Where row `n` of an expert's plane begins: `row` bytes a row in the source order, or -- the
+ * tiled order -- sixteen rows interleaved `piece` bytes at a time: byte b of row n is byte
+ * (b / piece) * 16 * piece + (n % 16) * piece + b % piece of the sixteen-row group n / 16. The
+ * codes are tiled 64 bytes at a time and the exponents 4, a 128 of K both, so that what a tile
+ * reads of its sixteen columns in one 128 is one contiguous kilobyte (and 64 bytes of exponents)
+ * instead of sixteen lines a row apart -- 2048 bytes apart in NemoChonk's down projection, which
+ * is sixteen lines of one cache set and eight pages -- while a column's own 64 bytes stay the
+ * one line they were. */
+__device__ __forceinline__ long mx_tiled(int tiled, int n, int row, int piece) {
+    return tiled ? (long)(n >> 4) * (16L * row) + (long)(n & 15) * piece : (long)n * row;
 }
 
 /* One e2m1 code and its block's exponent shift as an exact bf16 bit pattern: value (2+m) * 2^(E-2)
@@ -141,62 +157,87 @@ __device__ __forceinline__ float mx_bf(uint32_t bits) {
     return __uint_as_float((bits & 0xFFFFu) << 16);
 }
 
-/* One 32-value group of this lane's column against the eight rows it accumulates, the exact
+/* One 32-value group of this lane's row against the eight columns it accumulates, the exact
  * product sum in F32 ascending k -- the chain libref's quant_dot forms.
  *
  * It exists because gfx1151's bf16 WMMA dot product rounds at about one ulp of its own result:
  * benign against any real scale, but a group whose E8M0 exponent is far from 127 multiplies that
  * residue by up to 2^128, and the reference -- whose 32-value sum is exact, the products of an
  * e2m1 code and an e4m3 byte always being exactly representable -- would hold a zero or a
- * subnormal there. The lanes' A values are one row a lane, so the eight rows come from the wave;
- * each lane's own column supplies the codes. Every product below is exact, so the sum is
- * too. */
-__device__ __forceinline__ void mx_exact8(const uint32_t fa[2][8], const uint32_t fw[2][8], int h,
-                                          float* sub) {
-    float wf[32];
+ * subnormal there. The lane's own row supplies the activation values; the columns' codes come
+ * from the wave, one column a lane. Every product below is exact, so the sum is too.
+ *
+ * A cold path, written to stay small: the two 16-wide steps as a real loop, each decoding its
+ * own fragments. */
+__device__ __forceinline__ void mx_exact8(const uint4 a0, const uint4 a1, unsigned dw0,
+                                          unsigned dw1, int h, float* sub) {
 #pragma unroll
-    for (int c = 0; c < 2; ++c)
+    for (int ee = 0; ee < 8; ++ee) sub[ee] = 0.f;
+#pragma nounroll
+    for (int t = 0; t < 2; ++t) {
+        const uint4 av = t ? a1 : a0;
+        const uint32_t a4[4] = { av.x, av.y, av.z, av.w };
+        union { v16bf f; uint32_t u[8]; } qa, qw;
+        qa.f = halo::deq16_e4m3(a4);
+        qw.f = mx_wfrag_x(t ? dw1 : dw0, h);
 #pragma unroll
-        for (int j = 0; j < 16; ++j) wf[16 * c + j] = mx_bf(fw[c][j >> 1] >> (16 * (j & 1)));
-#pragma unroll
-    for (int ee = 0; ee < 8; ++ee) {
-        const int r = 2 * ee + h;
-        float s = 0.f;
-#pragma unroll
-        for (int c = 0; c < 2; ++c)
+        for (int ee = 0; ee < 8; ++ee) {
+            float s = sub[ee];
 #pragma unroll
             for (int d = 0; d < 8; ++d) {
-                const uint32_t dw = __shfl_sync(0xFFFFFFFFFFFFFFFFull, fa[c][d], r);
-                s = __fmaf_rn(mx_bf(dw), wf[16 * c + 2 * d], s);
-                s = __fmaf_rn(mx_bf(dw >> 16), wf[16 * c + 2 * d + 1], s);
+                const uint32_t dw = __shfl_sync(0xFFFFFFFFFFFFFFFFull, qw.u[d], 2 * ee + h);
+                s = __fmaf_rn(mx_bf(qa.u[d]), mx_bf(dw), s);
+                s = __fmaf_rn(mx_bf(qa.u[d] >> 16), mx_bf(dw >> 16), s);
             }
-        sub[ee] = s;
+            sub[ee] = s;
+        }
     }
 }
 
 constexpr int MX_AS_GROUP = 128;            /* K per activation f32 scale      */
-constexpr int MX_BN = 64;                   /* output columns a block owns     */
+constexpr int MX_CT = 4;                    /* column tiles a wave             */
+constexpr int MX_WAVES = 4;
+constexpr int MX_BN = 16 * MX_CT * MX_WAVES;   /* output columns a block owns  */
 constexpr int MX_RM = 16;                   /* sorted rows a block owns        */
-constexpr int MX_WAVES = MX_BN / 16;        /* one 16x16 tile a wave           */
 
-/* A block: MX_BN columns of the row tiles that begin in its MX_RM sorted rows.
+typedef __attribute__((address_space(1))) const uint32_t* mx_gu32;
+
+/* A block: MX_BN columns of the row tiles that begin in its MX_RM sorted rows, a wave MX_CT
+ * 16x16 WMMA tiles side by side.
  *
- * Lane l of a wave holds row (l & 15) of the A fragment and column (l & 15) of the B fragment
- * (halo_wmma.h: gfx1151 keeps the whole 16-wide k run in a lane), so the A gather is one 16-byte
- * chunk of one activation row a lane and needs no cross-lane step; the D fragment hands that lane
- * rows 2e + (l >> 4) of its column, eight sums a lane.
+ * The weights are the instruction's A operand and the activations its B: lane l of a wave holds
+ * 16 of K of weight column (l & 15) and 16 of K of activation row (l & 15) (halo_wmma.h: gfx1151
+ * keeps the whole 16-wide k run in a lane), and the D fragment hands that lane its own ROW's
+ * sums at columns 2e + (l >> 4), eight a lane. So a row's sixteen columns are the two halves'
+ * eights interleaved, and a lane stores its row's part of the wave as one contiguous run.
  *
  * Tiles are cut from each expert's run: tile j of a run that begins at row s is rows
  * [s + 16j, s + 16j + 16) of it, and belongs to the block that holds its first row. A block
  * therefore owns at most one later tile -- of the run that covers its first row -- and the first
- * tile of every run that begins inside it, and walks them in order. A prefill chunk of a layer
- * split between two cards leaves an expert a handful of rows here; cut from a fixed sixteen-row
- * grid, such a run took two tiles, each a pass over the expert's weights.
+ * tile of every run that begins inside it, and walks them in order.
+ *
+ * What bounds this kernel on gfx1151 is neither arithmetic nor bytes: it is the pages a wave
+ * touches. A tile is sixteen rows, and in the planes' own layout sixteen rows are sixteen pages
+ * -- an activation row of 4096 codes is a page, an output row of 4096 bf16 two -- so each time
+ * a wave gathers its A rows or stores its sums it walks sixteen translations. Measured on a
+ * real-text prefill pass's share of a split layer (12000 rows of 370 experts, HALO_PERF_ZIPF):
+ * the same output bytes with the same stores, aimed at one page a wave, took 1.3 ms instead of
+ * 6.9 at 4096 columns, and the gather of 4096-wide rows was 4 ms of a 9.5 ms pass. LDS is no
+ * way round it -- staging the rows through it a row a wave cost more than the gather it saved.
+ *
+ * So a wave does more with each page it touches: MX_CT column tiles off one gather of its
+ * sixteen rows, their sums stored 32 * MX_CT bytes a row. That is also a quarter of the waves,
+ * each with one prologue, and the activation bytes unpacked once for the four tiles: 9.7 and
+ * 10.3 ms a pass of that share at one tile a wave (4096 x 768, then 768 x 4096) are 7.0 and 8.5,
+ * and 6.9 and 6.8 over experts in the tiled order. More tiles a wave do not fit the registers;
+ * fewer, or two or eight waves a block, measured slower, as did asking for a 64's operands
+ * ahead of the fold before it (the wait is not what is left).
  *
  * A tile reads a 128 of K at a time -- its weights (one 64-byte line a column), exponents,
  * activation bytes and scales -- before it unpacks any, so a wave waits on memory once a 128
- * and not once a 16 (as mx_moe_row_kernel; measured there). The arithmetic a group is unchanged:
- * the two 16-wide steps summed apart, the exact fold behind its gate, (sub * sa) * sb.
+ * and not once a 16; nothing in the loop is behind a per-lane test, an absent row loading the
+ * plane's first row. The arithmetic a group is unchanged: the two 16-wide steps summed apart,
+ * the exact fold behind its gate, (sub * sa) * sb.
  *
  * A tile with no live row -- the scatter's -1 tail, most of the plane when the other card's rows
  * are dropped here -- costs its stores. */
@@ -207,20 +248,25 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int h = lane >> 4, c = lane & 15;
     const int b0 = blockIdx.x * MX_RM;
-    const int n = blockIdx.y * MX_BN + 16 * wave + c;
-    /* This lane's column: which part it belongs to, which of the class's rows that part's tile
-     * holds, and whether the column exists for each class at all. A tail block's columns past N
-     * are simply not written; a column past a narrower class's width keeps the zero it is given. */
-    const bool col_in = n < m.N;
+    const int nb = blockIdx.y * MX_BN + 16 * MX_CT * wave;
+    /* This lane's weight column of each column tile: which part it belongs to, which of the
+     * class's rows that part's tile holds, and whether the column exists for each class at all
+     * (`ckm`, a bit a column of the tile). A tail tile's columns past N are simply not written;
+     * a column past a narrower class's width keeps the zero it is given.
+     *
+     * `wnx` is the same for column (c + h) of the tile: the lane loads THAT column's exponents,
+     * so that one in-register permute a column pair hands each half the exponents of its own
+     * columns, 2e + h (the half's lane 2e holds them). */
     const int fy = m.N / m.parts;
-    const int part = col_in ? n / fy : 0, within = col_in ? n % fy : 0;
-    int fc[2], wn[2];
-    bool cok[2];
+    int cpart[MX_CT], cwith[MX_CT];
+    uint32_t cin[MX_CT];
 #pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        fc[q] = m.n[q] / m.parts;
-        wn[q] = part * fc[q] + within;
-        cok[q] = col_in && within < fc[q];
+    for (int ct = 0; ct < MX_CT; ++ct) {
+        const int n = nb + 16 * ct + c;
+        const bool col_in = n < m.N;
+        cpart[ct] = col_in ? n / fy : 0;
+        cwith[ct] = col_in ? n % fy : 0;
+        cin[ct] = (uint32_t)__ballot(col_in) & 0xFFFFu;
     }
     /* The expert whose run holds this block's first row: the last e with begin(e) <= b0, as
      * libref's routing search, which puts a row past the last offset in the last expert. */
@@ -240,128 +286,200 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
         if (rt >= end) continue;
         const int re = min(end, rt + 16);
         const int cls = e & 1, kc = m.k[cls];
-        /* The A fragment's row is (lane & 15) of the tile; a row past the run, a dropped slot
-         * and a row past the activation's own row count all read as zeros. */
-        const int ra = rt + c;
+        /* This lane's row is (lane & 15) of the tile; a row past the run, a dropped slot and a
+         * row past the activation's own row count are all absent. */
+        const int r = rt + c;
         int ar = -1;
-        if (ra < re) {
-            const int sv = sorted[ra];
+        if (r < re) {
+            const int sv = sorted[r];
             if (sv >= 0) {
-                const int t = m.sorted_a ? ra : sv / m.topk;
+                const int t = m.sorted_a ? r : sv / m.topk;
                 if (t < m.Arows) ar = t;
             }
         }
-        if (!__any(ar >= 0)) {
-            /* A dead tile is its stores: a row's sixteen columns as one 32-byte store by the lane
-             * that holds the row. */
-            const int nb = blockIdx.y * MX_BN + 16 * wave;
-            const int r = rt + c;
+        const bool rowon = ar >= 0;
+        uint16_t* const yr = y + (long)r * m.yr + nb;
+        if (!__any(rowon)) {
+            /* A dead tile is its stores: a row's columns by the lane that holds the row. */
             if (h == 0 && r < re) {
-                uint16_t* yp = y + (long)r * m.yr + nb;
-                if (nb + 16 <= m.N) {
-                    const uint4 z = make_uint4(0, 0, 0, 0);
-                    __builtin_memcpy(yp, &z, 16);
-                    __builtin_memcpy(yp + 8, &z, 16);
-                } else {
-                    for (int q = 0; q < 16 && nb + q < m.N; ++q) yp[q] = (uint16_t)0;
+#pragma unroll
+                for (int ct = 0; ct < MX_CT; ++ct) {
+                    if (nb + 16 * ct + 16 <= m.N) {
+                        const uint4 z = make_uint4(0, 0, 0, 0);
+                        __builtin_memcpy(yr + 16 * ct, &z, 16);
+                        __builtin_memcpy(yr + 16 * ct + 8, &z, 16);
+                    } else {
+                        for (int q = 0; q < 16 && nb + 16 * ct + q < m.N; ++q)
+                            yr[16 * ct + q] = (uint16_t)0;
+                    }
                 }
             }
             continue;
         }
-        const uint8_t* ap = ar >= 0 ? aq + (long)ar * m.ar : nullptr;
-        /* The activation row of each of the eight rows this lane accumulates: lane (2e + h) of
-         * the wave holds it. */
-        int asrow[8];
+        /* Every lane loads, an absent row from the plane's first row: its sums are never
+         * stored, and a load behind a per-lane test is a branch a load. */
+        const uint8_t* const ap = aq + (long)max(ar, 0) * m.ar;
+        const float* const sp = as + (long)max(ar, 0) * m.asr;
+        mx_gu32 wrow[MX_CT], srow[MX_CT];
+        uint32_t ckm[MX_CT];
+        const int fc = m.n[cls] / m.parts;
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee)
-            asrow[ee] = __shfl_sync(0xFFFFFFFFFFFFFFFFull, ar, 2 * ee + h);
-        const uint8_t* wrow = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1) +
-                              (long)(cok[cls] ? wn[cls] : 0) * m.wrow[cls];
-        const uint8_t* srow = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1) +
-                              (long)(cok[cls] ? wn[cls] : 0) * m.srow[cls];
-        float total[8];
+        for (int ct = 0; ct < MX_CT; ++ct) {
+            const bool ok = ((cin[ct] >> c) & 1u) && cwith[ct] < fc;
+            const int wn = ok ? cpart[ct] * fc + cwith[ct] : 0;
+            const int wnx = __shfl_sync(0xFFFFFFFFFFFFFFFFull, wn, 16 * h + ((c + h) & 15));
+            ckm[ct] = (uint32_t)__ballot(ok) & 0xFFFFu;
+            wrow[ct] = (mx_gu32)(mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1) +
+                                 mx_tiled(m.wtile, wn, m.wrow[cls], 64) + 4 * h);
+            srow[ct] = (mx_gu32)(mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1) +
+                                 mx_tiled(m.wtile, wnx, m.srow[cls], 4));
+        }
+        /* A column's next 128 of K is sixteen dwords on in its row, 256 in the tiled order;
+         * its exponents one dword on, sixteen. */
+        const int wq = m.wtile ? 256 : 16, sq = m.wtile ? 16 : 1;
+        float total[MX_CT][8];
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee) total[ee] = 0.f;
+        for (int ct = 0; ct < MX_CT; ++ct)
+#pragma unroll
+            for (int ee = 0; ee < 8; ++ee) total[ct][ee] = 0.f;
         for (int kb = 0; kb < kc; kb += 128) {
-            uint4 wv[4], a8[8];
-            __builtin_memcpy(wv, wrow + kb / 2, 64);
-            unsigned exps;
-            __builtin_memcpy(&exps, srow + kb / 32, 4);
+            /* This half's dword of each 16-wide k step of each of the lane's columns
+             * (mx_wfrag_x), and the exponents of the column it holds them for. */
+            uint32_t wd[MX_CT][8], ex[MX_CT];
 #pragma unroll
-            for (int q = 0; q < 8; ++q) a8[q] = make_uint4(0, 0, 0, 0);
-            if (ap) __builtin_memcpy(a8, ap + kb, 128);
-            /* The scales of the eight rows, a group of four at `a_group` 32 (each 32-value
-             * group folds its own), else the 128's one. An absent row counts as 1. */
-            float act[8][4];
+            for (int ct = 0; ct < MX_CT; ++ct) {
 #pragma unroll
-            for (int ee = 0; ee < 8; ++ee) {
-                act[ee][0] = act[ee][1] = act[ee][2] = act[ee][3] = 1.f;
-                if (asrow[ee] >= 0) {
-                    const float* sp = as + (long)asrow[ee] * m.asr;
-                    if (m.ag32) __builtin_memcpy(act[ee], sp + kb / 32, 16);
-                    else act[ee][0] = act[ee][1] = act[ee][2] = act[ee][3] = sp[kb / 128];
-                }
+                for (int q = 0; q < 8; ++q) wd[ct][q] = wrow[ct][(kb / 128) * wq + 2 * q];
+                ex[ct] = srow[ct][(kb / 128) * sq];
             }
+            uint4 a8[8];
+            __builtin_memcpy(a8, ap + kb, 128);
+            /* The row's scales, a group of four at `a_group` 32 (each 32-value group folds its
+             * own), else the 128's one. An absent row has none: it takes no part in the exact
+             * fold's gate. */
+            float sa[4];
+            if (m.ag32) __builtin_memcpy(sa, sp + kb / 32, 16);
+            else sa[0] = sa[1] = sa[2] = sa[3] = sp[kb / 128];
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                float amax = 0.f;
-#pragma unroll
-                for (int ee = 0; ee < 8; ++ee) amax = max(amax, act[ee][g]);
-                /* The fragments of the group's two 16-wide k steps, and its codes. */
-                uint32_t fa[2][8], fw[2][8];
+                const float sg = rowon ? sa[g] : 0.f;
+                /* The largest scale of the tile's rows, in every lane. */
+                uint32_t sm = __float_as_uint(sg);
+#define MX_ROT(LO, HI)                                                                        \
+                sm = __float_as_uint(max(__uint_as_float(sm), __uint_as_float(                \
+                    __builtin_amdgcn_permlane16(sm, sm, LO, HI, false, false))))
+                MX_ROT(0xFEDCBA98u, 0x76543210u);
+                MX_ROT(0xBA987654u, 0x3210FEDCu);
+                MX_ROT(0x98765432u, 0x10FEDCBAu);
+                MX_ROT(0x87654321u, 0x0FEDCBA9u);
+#undef MX_ROT
+                const float sgmax = __uint_as_float(sm);
+                /* The group's two 16-wide k steps of the rows, unpacked once for the wave's
+                 * column tiles. */
+                v16bf qa[2];
 #pragma unroll
                 for (int t = 0; t < 2; ++t) {
                     const uint4 av = a8[2 * g + t];
                     const uint32_t a4[4] = { av.x, av.y, av.z, av.w };
-                    const unsigned dw = t ? (h ? wv[g].w : wv[g].z) : (h ? wv[g].y : wv[g].x);
-                    union { v16bf f; uint32_t u[8]; } qa, qw;
-                    qa.f = halo::deq16_e4m3(a4);
-                    qw.f = mx_wfrag_x(dw, h);
-#pragma unroll
-                    for (int d = 0; d < 8; ++d) {
-                        fa[t][d] = qa.u[d];
-                        fw[t][d] = qw.u[d];
-                    }
+                    qa[t] = halo::deq16_e4m3(a4);
                 }
-                const float sb = mx_e8m0((exps >> (8 * g)) & 0xFFu);
+                /* The exponent of the column the lane holds it for, and whether any (row,
+                 * column) of the wave has a scale large enough to magnify the mma's last-bit
+                 * rounding past the tolerance: that group takes the exact fold. */
+                float sx[MX_CT], sxmax = 0.f;
+#pragma unroll
+                for (int ct = 0; ct < MX_CT; ++ct) {
+                    sx[ct] = mx_e8m0((ex[ct] >> (8 * g)) & 0xFFu);
+                    sxmax = max(sxmax, sx[ct]);
+                }
                 /* The two 16-wide k steps go to separate accumulators, added in F32 rather than
                  * chained through the mma's own C: the products are exact, and a pair that
-                 * cancels then cancels in the reference's terms. A scale large enough to magnify
-                 * the mma's last-bit rounding past the tolerance takes the exact fold. */
-                v8f sub;
-                if (__any(sb * amax > 1.f)) {
-                    union { float f[8]; v8f v; } q;
-                    mx_exact8(fa, fw, h, q.f);
-                    sub = q.v;
-                } else {
-                    union { float f[8]; v8f v; } q;
-                    q.v = (v8f)(0.f);
+                 * cancels then cancels in the reference's terms. Then libref's quant_dot order,
+                 * (sub * sa) * sb, so the numbers are its numbers; the exponents of the eight
+                 * columns the lane accumulates are the half's lanes 2e. */
+#define MX_FOLD(D0, D1, SX, EXACT)                                                            \
+                do {                                                                          \
+                    union { float f[8]; v8f v; } u;                                           \
+                    u.v = halo::mma(mx_wfrag_x((D0), h), qa[0], (v8f)(0.f)) +                 \
+                          halo::mma(mx_wfrag_x((D1), h), qa[1], (v8f)(0.f));                  \
+                    if ((EXACT) && __any((SX) * sgmax > 1.f))                                 \
+                        mx_exact8(a8[2 * g], a8[2 * g + 1], (D0), (D1), h, u.f);              \
+                    const uint32_t sxu = __float_as_uint(SX);                                 \
+                    _Pragma("unroll") for (int ee = 0; ee < 8; ++ee) {                        \
+                        const uint32_t sel = 0x11111111u * (uint32_t)(2 * ee);                \
+                        const float sb = __uint_as_float(                                     \
+                            __builtin_amdgcn_permlane16(sxu, sxu, sel, sel, false, false));   \
+                        tm[ee] = (u.f[ee] * sg) * sb;                                         \
+                    }                                                                         \
+                } while (0)
+                if (!__any(sxmax * sgmax > 1.f)) {
 #pragma unroll
-                    for (int t = 0; t < 2; ++t) {
-                        union { uint32_t u[8]; v16bf f; } ua, uw;
+                    for (int ct = 0; ct < MX_CT; ++ct) {
+                        float tm[8];
+                        MX_FOLD(wd[ct][2 * g], wd[ct][2 * g + 1], sx[ct], false);
 #pragma unroll
-                        for (int d = 0; d < 8; ++d) {
-                            ua.u[d] = fa[t][d];
-                            uw.u[d] = fw[t][d];
-                        }
-                        q.v += halo::mma(ua.f, uw.f, (v8f)(0.f));
+                        for (int ee = 0; ee < 8; ++ee) total[ct][ee] += tm[ee];
                     }
-                    sub = q.v;
-                }
-                /* libref's quant_dot order, (sub * sa) * sb, so the numbers are its numbers. */
+                } else {
+                    /* Cold: one copy for the wave's column tiles, each in its turn. */
+#pragma nounroll
+                    for (int ct = 0; ct < MX_CT; ++ct) {
+                        uint32_t d0 = wd[0][2 * g], d1 = wd[0][2 * g + 1];
+                        float sxc = sx[0], tm[8];
 #pragma unroll
-                for (int ee = 0; ee < 8; ++ee) total[ee] += (sub[ee] * act[ee][g]) * sb;
+                        for (int j = 1; j < MX_CT; ++j)
+                            if (ct == j) {
+                                d0 = wd[j][2 * g];
+                                d1 = wd[j][2 * g + 1];
+                                sxc = sx[j];
+                            }
+                        MX_FOLD(d0, d1, sxc, true);
+#pragma unroll
+                        for (int j = 0; j < MX_CT; ++j)
+                            if (ct == j) {
+#pragma unroll
+                                for (int ee = 0; ee < 8; ++ee) total[j][ee] += tm[ee];
+                            }
+                    }
+                }
+#undef MX_FOLD
             }
         }
+        /* A dropped slot inside a live run keeps the zero: its fold is 0 * scale, and a column
+         * whose E8M0 byte is 255 makes that 0 * NaN. A column past the class's width in this
+         * part likewise. */
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee) {
-            const int r = rt + 2 * ee + h;
-            if (r >= re || !col_in) continue;
-            /* A dropped slot inside a live run keeps the zero: its fold is 0 * scale, and a
-             * column whose E8M0 byte is 255 makes that 0 * NaN. Column past the class's width
-             * in this part likewise. */
-            y[(long)r * m.yr + n] = (cok[cls] && asrow[ee] >= 0) ? halo::f32_to_bf16(total[ee])
-                                                                 : (uint16_t)0;
+        for (int ct = 0; ct < MX_CT; ++ct) {
+            uint32_t pk[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                uint32_t v = 0;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int ee = 2 * q + j;
+                    const bool on = rowon && ((ckm[ct] >> (2 * ee + h)) & 1u);
+                    v |= (on ? (uint32_t)halo::f32_to_bf16(total[ct][ee]) : 0u) << (16 * j);
+                }
+                pk[q] = v;
+            }
+            if (nb + 16 * ct + 16 <= m.N) {
+                /* The row's sixteen columns are the two halves' eights interleaved: 32 bytes by
+                 * the lower half's lane. */
+                uint32_t o[8];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t ot = __builtin_amdgcn_permlanex16(pk[q], pk[q], 0x76543210u,
+                                                                     0xfedcba98u, false, false);
+                    o[2 * q] = (pk[q] & 0xFFFFu) | (ot << 16);
+                    o[2 * q + 1] = (pk[q] >> 16) | (ot & 0xFFFF0000u);
+                }
+                if (h == 0 && r < re) __builtin_memcpy(yr + 16 * ct, o, 32);
+            } else if (r < re) {
+#pragma unroll
+                for (int ee = 0; ee < 8; ++ee)
+                    if (nb + 16 * ct + 2 * ee + h < m.N)
+                        yr[16 * ct + 2 * ee + h] = (uint16_t)(pk[ee >> 1] >> (16 * (ee & 1)));
+            }
         }
     }
 }
@@ -394,7 +512,7 @@ __device__ __forceinline__ float mx_exact1(const uint32_t fa[2][8], const uint32
  *
  * The arithmetic is the tile kernel's for a row alone in its tile, bit for bit: the same
  * fragments, the same two separately summed 16-wide steps, the same exact fold behind the same
- * gate (the tile's other rows are absent there and count as scale 1), the same (sub * sa) * sb a
+ * gate (an absent row takes no part in it), the same (sub * sa) * sb a
  * group -- and the groups' terms, parked in LDS, are added by one wave in ascending K, which is
  * the tile kernel's chain. */
 constexpr int MX_RW_WAVES = 32;
@@ -430,17 +548,18 @@ __global__ __launch_bounds__(32 * MX_RW_WAVES) void mx_moe_row_kernel(
     const int fc = m.n[cls] / m.parts;
     const bool cok = col_in && within < fc;
     const int wn = cok ? part * fc + within : 0;
-    const uint8_t* wrow = mx_entry(cls ? w1 : w0, m.wstep[cls], lo >> 1) + (long)wn * m.wrow[cls];
-    const uint8_t* srow = mx_entry(cls ? s1 : s0, m.sstep[cls], lo >> 1) + (long)wn * m.srow[cls];
+    const uint8_t* wrow = mx_entry(cls ? w1 : w0, m.wstep[cls], lo >> 1) + mx_tiled(m.wtile, wn, m.wrow[cls], 64);
+    const uint8_t* srow = mx_entry(cls ? s1 : s0, m.sstep[cls], lo >> 1) + mx_tiled(m.wtile, wn, m.srow[cls], 4);
     const uint8_t* ap = aq + (long)t * m.ar;
     const float* sp = as + (long)t * m.asr;
     float* const slot = red + c;
     const int kb0 = wave * m.rw_kbs * 128, kb1 = min(kc, kb0 + m.rw_kbs * 128);
     for (int kb = kb0; kb < kb1; kb += 128) {
         uint4 wv[4], a8[8];
-        __builtin_memcpy(wv, wrow + kb / 2, 64);
         unsigned exps;
-        __builtin_memcpy(&exps, srow + kb / 32, 4);
+        /* The column's 128 of K: 64 bytes on in its row, a kilobyte on in the tiled order. */
+        __builtin_memcpy(wv, wrow + (kb / 128) * (m.wtile ? 1024 : 64), 64);
+        __builtin_memcpy(&exps, srow + (kb / 128) * (m.wtile ? 64 : 4), 4);
         /* The A fragment's row is (lane & 15) of the tile, and the tile's one row is row 0. */
 #pragma unroll
         for (int q = 0; q < 8; ++q) a8[q] = make_uint4(0, 0, 0, 0);
@@ -468,7 +587,7 @@ __global__ __launch_bounds__(32 * MX_RW_WAVES) void mx_moe_row_kernel(
             }
             const float sb = mx_e8m0((exps >> (8 * g)) & 0xFFu);
             float sub;
-            if (__any(sb * max(sa, 1.f) > 1.f)) {
+            if (__any(sb * sa > 1.f)) {
                 sub = mx_exact1(fa, fw);
             } else {
                 union { float f[8]; v8f v; } q8;
@@ -553,6 +672,10 @@ int mx_body(const RadArgs* a, RadStream stream) {
     const long ag = halo_geti_or(a, "a_group", MX_AS_GROUP);
     if (ag != MX_AS_GROUP && ag != 32) return HALO_NO(RAD_E_SHAPE);
     m.ag32 = ag == 32 ? 1 : 0;
+    /* `w_tiled`: the experts' planes in the tiled order (mx_tiled), which needs whole sixteens
+     * of rows and one part. */
+    m.wtile = halo_geti_or(a, "w_tiled", 0) ? 1 : 0;
+    if (m.wtile && (parts != 1 || nn[0] % 16 || nn[1] % 16)) return HALO_NO(RAD_E_SHAPE);
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
         sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
         return HALO_NO(RAD_E_DTYPE);

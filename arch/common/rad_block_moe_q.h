@@ -801,6 +801,11 @@ struct MoeQ {
                   int par, int stage) const;
     void pass_aux_end(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar, int par) const;
     bool   aux = false;
+    /* Local (aux device): `tiled_dn` -- set before declare -- asks the aux card's down GEMM to
+     * read its experts in the tiled order (moe_gemm_q's `w_tiled`; rad_aux_tile rewrites the
+     * planes). `tiled_dn_on` says the op was declared so, over `dn_n` rows of `dn_k` codes. */
+    bool   tiled_dn = false, tiled_dn_on = false;
+    int64_t dn_n = 0, dn_k = 0;
     rad_op op_aux_combine = 0;   /* scale_rows: h.x = bf16(sout * act(sgate)) + moe */
     /* Local (aux device, split): `aux_part` -- this instance is the partner of an aux instance;
      * it routes externally (Config::ext_router: no router, reads the `ids`, `ew` the aux instance
@@ -2142,6 +2147,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                      {down_eff.cq(), down_eff.cs()});
         }
     }
+    /* The down GEMM of the usual two-class form; on the aux card, in the tiled order when asked
+     * (one cohort of whole sixteens of rows, 16-wide k steps). */
+    auto decl_dn = [&](const RadParam* p, int n, const std::vector<rad_weight>& tab) {
+        std::vector<RadParam> ps(p, p + n);
+        if (aux && tiled_dn && cohorts.size() == 1 && ncls <= 2 && !c.cyclic6 &&
+            wq[0] == wq[1] && g.n_embd % 16 == 0 && wq[0] % 128 == 0) {
+            ps.push_back(RAD_INT("w_tiled", 1));
+            tiled_dn_on = true;
+            dn_n = g.n_embd;
+            dn_k = wq[0];
+        }
+        return decl_q("moe_gemm_q", ps.data(), (int)ps.size(), tab);
+    };
     for (Cohort& co : cohorts) {
         const std::vector<rad_weight> tab = tables(co, w_dn, w_dns);
         const char* const dtype = edtype_of(co, 1);
@@ -2177,7 +2195,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            RAD_INT("skip_mod6", skip_mod6)), tab.data(), (int)tab.size())
             : ncls == 4
             ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
-            : decl_q("moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut, tab);
+            : decl_dn(p2, (int)(sizeof p2 / sizeof *p2) - cut, tab);
         co.op[1] = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
     }
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
@@ -3156,6 +3174,22 @@ inline void MoeQ::pass_aux(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
         if (rad_lane_host_wait(c_) == RAD_OK && eo) {
             const int64_t n = eo[c.n_expert];
             if (n >= 0 && n <= rows * k) live = std::max<int64_t>(k, (n + k - 1) / k * k);
+            /* RADIANCE_AUX_LIVE_LOG: what the aux card's GEMMs are handed this pass. */
+            static const bool live_log = std::getenv("RADIANCE_AUX_LIVE_LOG") != nullptr;
+            if (live_log) {
+                long touched = 0, t16 = 0, t32 = 0, t64 = 0, mx = 0;
+                for (int e = 0; e < c.n_expert; ++e) {
+                    const long q = (long)eo[e + 1] - (long)eo[e];
+                    if (q <= 0) continue;
+                    ++touched;
+                    t16 += (q + 15) / 16;
+                    t32 += (q + 31) / 32;
+                    t64 += (q + 63) / 64;
+                    mx = std::max(mx, q);
+                }
+                std::fprintf(stderr, "AUXLIVE rows=%lld live=%lld experts=%d touched=%ld t16=%ld t32=%ld t64=%ld max=%ld\n",
+                             (long long)(rows * k), (long long)n, (int)c.n_expert, touched, t16, t32, t64, mx);
+            }
         }
     }
     rad_lane(c_, 2);

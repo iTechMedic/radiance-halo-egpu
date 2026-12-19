@@ -765,6 +765,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     {
         const char* ad = std::getenv("RADIANCE_AUX_ADAPT");
         m.moe_cfg.fixed_r = m.moe_cfg.aux_r > 0 && ad && *ad && *ad != '0';
+        /* RADIANCE_AUX_TILED: the aux card's down experts in the tiled order (Config::aux_tiled),
+         * for an aux kernel library whose moe_gemm_q takes `w_tiled` (libhalo). */
+        const char* tl = std::getenv("RADIANCE_AUX_TILED");
+        m.moe_cfg.aux_tiled = m.moe_cfg.aux_r > 0 && tl && *tl && *tl != '0';
     }
     /* RADIANCE_AUX_PERM: one line a MoE layer, in layer order, of the layer's checkpoint expert
      * ids in slot order, coldest first -- the last aux_r slots are the rank's card's. */
@@ -995,6 +999,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (!m.inject.ok(batch, T)) {
         rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
         return;
+    }
+    /* Local (aux split, the tiled order): ahead of the first pass, the aux card's down planes
+     * as its down GEMM reads them (NemoChonkMoe::aux_tile). */
+    if (m.moe_cfg.aux_r > 0 && m.moe_cfg.aux_tiled) {
+        for (const Layer& l : m.layers) {
+            if (!l.bl.ffn || l.bl.ffn == '-') continue;
+            if (l.moe.aux_tile(c) < 0) {
+                rad_step_fail(c, "mistrallarge5: the aux card's down experts could not be put in the tiled order");
+                return;
+            }
+        }
     }
     /* Local (aux split, adaptive placement): ahead of a trunk pass, the experts the split's two
      * cards should trade (NemoChonkMoe::aux_adapt); the core's budget bounds the round. Fewer a

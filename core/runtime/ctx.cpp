@@ -1,6 +1,7 @@
 /* ctx.cpp -- the run phase outside the hot path: arena and plan bring-up, the step driver, the
  * routing handoff and opt-in per-op timing. The hot path is issue.cpp.
  */
+#include <thread>
 #include <vector>
 #include "ctx.h"
 #include "kvstream/bind.h"
@@ -1370,6 +1371,92 @@ int Ctx::aux_adapt_plan(int layer, int64_t nb, int64_t ne, RadAuxSwap* out, int 
     return n;
 }
 
+/* The tiled order of an expert plane (rad_aux_tile): `rows` rows of `row` bytes, sixteen rows
+ * interleaved `piece` bytes at a time. */
+static void aux_tile_bytes(char* dst, const char* src, int64_t rows, int64_t row, int piece) {
+    const int64_t np = row / piece;
+    for (int64_t g = 0; g < rows / 16; ++g) {
+        char* d = dst + g * 16 * row;
+        const char* sg = src + g * 16 * row;
+        for (int64_t r = 0; r < 16; ++r) {
+            const char* sr = sg + r * row;
+            char* dr = d + r * piece;
+            for (int64_t j = 0; j < np; ++j) std::memcpy(dr + j * 16 * piece, sr + j * piece, (size_t)piece);
+        }
+    }
+}
+static void aux_untile_bytes(char* dst, const char* src, int64_t rows, int64_t row, int piece) {
+    const int64_t np = row / piece;
+    for (int64_t g = 0; g < rows / 16; ++g) {
+        const char* sg = src + g * 16 * row;
+        char* d = dst + g * 16 * row;
+        for (int64_t r = 0; r < 16; ++r) {
+            char* dr = d + r * row;
+            const char* sr = sg + r * piece;
+            for (int64_t j = 0; j < np; ++j) std::memcpy(dr + j * piece, sr + j * 16 * piece, (size_t)piece);
+        }
+    }
+}
+
+int Ctx::aux_tile(const rad_weight* ws, int n, int64_t rows, int64_t row_bytes, int piece) {
+    if (!ws || n <= 0 || rows <= 0 || rows % 16 || piece <= 0 || row_bytes <= 0 || row_bytes % piece)
+        return RAD_E_INVAL;
+    const Program& P = *program_;
+    if (aux_tiled_.size() != P.weights.size()) aux_tiled_.resize(P.weights.size());
+    struct Job { char* p; rad_weight w; };
+    std::vector<Job> jobs;
+    for (int i = 0; i < n; ++i) {
+        const rad_weight w = ws[i];
+        if (w == RAD_NULL_HANDLE) continue;
+        if ((size_t)w >= P.weights.size()) return RAD_E_INVAL;
+        if (aux_tiled_[w].piece) continue;
+        const WeightInfo& wi = P.weights[w];
+        char* p = (char*)resolve_weight(w);
+        if (!p || !wi.identity || wi.stored_bytes != rows * row_bytes) {
+            RAD_ERR("aux tile: '%s' is not %lld rows of %lld stored bytes in the container's order "
+                    "(%lld stored bytes%s)", wi.name.c_str(), (long long)rows, (long long)row_bytes,
+                    (long long)wi.stored_bytes, wi.identity ? "" : ", a kernel layout");
+            return RAD_E_INVAL;
+        }
+        jobs.push_back({ p, w });
+    }
+    if (jobs.empty()) return 0;
+    /* Quiesce: every pass issued so far has run on both cards before a byte moves. */
+    int rc = RAD_OK;
+    if (lane1_) rc = rad_stream_sync(lane1_);
+    if (rc >= 0 && aux_stream_) {
+        rc = rad_dev_set(program_->aux_device);
+        if (rc >= 0) rc = rad_stream_sync(aux_stream_);
+        const int back = rad_dev_set(device_);
+        if (rc >= 0) rc = back;
+    }
+    if (rc >= 0) rc = rad_stream_sync(stream_);
+    if (rc < 0) return rc;
+    const int64_t t0 = aux_now_ms();
+    const size_t bytes = (size_t)(rows * row_bytes);
+    const unsigned nt = std::max(1u, std::min<unsigned>(16u, std::thread::hardware_concurrency() / 2));
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        std::vector<char> tmp(bytes);
+        for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1)) {
+            std::memcpy(tmp.data(), jobs[i].p, bytes);
+            aux_tile_bytes(jobs[i].p, tmp.data(), rows, row_bytes, piece);
+        }
+    };
+    std::vector<std::thread> th;
+    for (unsigned t = 1; t < nt && t < jobs.size(); ++t) th.emplace_back(work);
+    work();
+    for (std::thread& t : th) t.join();
+    for (const Job& j : jobs) aux_tiled_[j.w] = { rows, row_bytes, piece };
+    /* The host wrote the aux units: the next dispatch of either card acquires at system scope. */
+    if (aux_stream_ && rad_dev_set(program_->aux_device) >= 0) rad_dev_host_wrote();
+    (void)rad_dev_set(device_);
+    rad_dev_host_wrote();
+    RAD_INFO("aux tile: %zu planes of %lld x %lld bytes in the tiled order (%d bytes a piece), %lld ms",
+             jobs.size(), (long long)rows, (long long)row_bytes, piece, (long long)(aux_now_ms() - t0));
+    return (int)jobs.size();
+}
+
 int Ctx::aux_adapt_weights(rad_weight aux_w, rad_weight rank_w) {
     AuxAdapt& a = aux_adapt_;
     if (!a.on) return RAD_E_STATE;
@@ -1385,8 +1472,10 @@ int Ctx::aux_adapt_weights(rad_weight aux_w, rad_weight rank_w) {
     const WeightInfo& wr = P.weights[rank_w];
     void* pa = resolve_weight(aux_w);
     void* pr = resolve_weight(rank_w);
+    const AuxTile tile = (size_t)aux_w < aux_tiled_.size() ? aux_tiled_[aux_w] : AuxTile{};
     if (!pa || !pr || pa == pr || !wa.identity || !wr.identity || wa.stored_bytes <= 0 ||
-        wa.stored_bytes != wr.stored_bytes || wa.stored_bytes > a.tmp_bytes) {
+        wa.stored_bytes != wr.stored_bytes ||
+        wa.stored_bytes * (tile.piece ? 2 : 1) > a.tmp_bytes) {
         RAD_ERR("aux adapt: '%s' and '%s' cannot trade places (%lld and %lld stored bytes, %s)",
                 wa.name.c_str(), wr.name.c_str(), (long long)wa.stored_bytes,
                 (long long)wr.stored_bytes,
@@ -1398,7 +1487,7 @@ int Ctx::aux_adapt_weights(rad_weight aux_w, rad_weight rank_w) {
         RAD_ERR("aux adapt: '%s' or '%s' is named twice in one round", wa.name.c_str(), wr.name.c_str());
         return RAD_E_INVAL;
     }
-    a.xw.push_back({ pa, pr, wa.stored_bytes });
+    a.xw.push_back({ pa, pr, wa.stored_bytes, tile.rows, tile.row, tile.piece });
     return RAD_OK;
 }
 
@@ -1433,18 +1522,23 @@ int Ctx::aux_adapt_rows(rad_weight w, int64_t i, int64_t j) {
  * crosswise; the staged expert bytes into the aux units, by the host. */
 int Ctx::aux_adapt_flush() {
     AuxAdapt& a = aux_adapt_;
+    /* A plane the aux unit holds in the tiled order takes two staging slots: the card's bytes,
+     * and the unit's own put back in the source order, which is what the card is sent. */
+    auto need = [](const AuxAdapt::Xw& x) { return x.piece ? 2 * x.bytes : x.bytes; };
     size_t iw = 0, ir = 0;
     while (iw < a.xw.size() || ir < a.xr.size()) {
         const size_t w0 = iw, r0 = ir;
         int64_t used = 0;
-        while (iw < a.xw.size() && used + a.xw[iw].bytes <= a.tmp_bytes) used += a.xw[iw++].bytes;
+        while (iw < a.xw.size() && used + need(a.xw[iw]) <= a.tmp_bytes) used += need(a.xw[iw++]);
         while (iw == a.xw.size() && ir < a.xr.size() && used + 2 * a.xr[ir].bytes <= a.tmp_bytes)
             used += 2 * a.xr[ir++].bytes;
         if (iw == w0 && ir == r0) return RAD_E_NOMEM;
         char* t = (char*)a.tmp;
         for (size_t k = w0; k < iw; ++k) {
-            RAD_TRY(rad_memcpy_async(t, a.xw[k].dev, a.xw[k].bytes, stream_));
-            t += a.xw[k].bytes;
+            const AuxAdapt::Xw& x = a.xw[k];
+            RAD_TRY(rad_memcpy_async(t, x.dev, x.bytes, stream_));
+            if (x.piece) aux_untile_bytes(t + x.bytes, (const char*)x.host, x.rows, x.row, x.piece);
+            t += need(x);
         }
         for (size_t k = r0; k < ir; ++k) {
             RAD_TRY(rad_memcpy_async(t, a.xr[k].a, a.xr[k].bytes, stream_));
@@ -1454,8 +1548,9 @@ int Ctx::aux_adapt_flush() {
         RAD_TRY(rad_stream_sync(stream_));
         t = (char*)a.tmp;
         for (size_t k = w0; k < iw; ++k) {
-            RAD_TRY(rad_memcpy_async(a.xw[k].dev, a.xw[k].host, a.xw[k].bytes, stream_));
-            t += a.xw[k].bytes;
+            const AuxAdapt::Xw& x = a.xw[k];
+            RAD_TRY(rad_memcpy_async(x.dev, x.piece ? (void*)(t + x.bytes) : x.host, x.bytes, stream_));
+            t += need(x);
         }
         for (size_t k = r0; k < ir; ++k) {
             RAD_TRY(rad_memcpy_async(a.xr[k].a, t + a.xr[k].bytes, a.xr[k].bytes, stream_));
@@ -1465,8 +1560,10 @@ int Ctx::aux_adapt_flush() {
         RAD_TRY(rad_stream_sync(stream_));
         t = (char*)a.tmp;
         for (size_t k = w0; k < iw; ++k) {
-            std::memcpy(a.xw[k].host, t, (size_t)a.xw[k].bytes);
-            t += a.xw[k].bytes;
+            const AuxAdapt::Xw& x = a.xw[k];
+            if (x.piece) aux_tile_bytes((char*)x.host, t, x.rows, x.row, x.piece);
+            else std::memcpy(x.host, t, (size_t)x.bytes);
+            t += need(x);
         }
     }
     return RAD_OK;

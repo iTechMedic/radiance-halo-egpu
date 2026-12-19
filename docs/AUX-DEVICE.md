@@ -180,6 +180,44 @@ quantiser to it. The rows the other card serves were a workgroup each to skip on
 gate_up GEMM's 28 ms at 4096 tokens). Same results; prefill went from 1.78K to 2.12K t/s on the
 static order. `RADIANCE_AUX_LIVE_ROWS=N` moves the threshold, `0` turns it off.
 
+### The tiled order (`RADIANCE_AUX_TILED=1`, `mistrallarge5`)
+
+The aux card reads its experts from memory it shares with the CPU, in the container's order: a row
+a weight column. NemoChonk-Nano's down projection is 768 rows of 2048 bytes, so the sixteen columns
+of a WMMA tile are sixteen cache lines exactly 2048 bytes apart -- one cache set, eight pages -- at
+every 128 of K. With `RADIANCE_AUX_TILED=1` the aux card's down planes are rewritten once, before
+the first pass, in the tiled order: sixteen rows interleaved a 128 of K at a time (64 bytes of codes,
+4 of exponents), so a tile's 128 is one contiguous kilobyte. The plugin asks for it
+(`rad_aux_tile`, about 15 ms a layer on sixteen threads), the down GEMM is declared with
+`w_tiled: 1`, and an adaptive exchange translates the plane on its way to and from the rank's card,
+where the container's order stays (about 1.35 ms an exchange, as before). Same results, bit for
+bit: the answers of a static server without it and of an adaptive one with it are the same
+characters.
+
+It is worth 20% of the aux card's down GEMM at a real-text prefill pass's share (8.5 to 6.8 ms for
+12000 rows of 370 experts), a third at half that share. The decode kernel reads the same bytes at
+other addresses, 17% slower on its own (151 to 177 us for 14 rows); a converged adaptive placement
+leaves the aux card so few rows that a decode step does not move (26.6 against 26.6 ms), an
+unadapted one loses 3%. The gate_up planes stay as they are: their rows are 384 bytes and gain
+nothing.
+
+### The aux card's expert GEMM on gfx1151
+
+What bounds `moe_gemm_mxfp4a8` at prefill heights on the 8060S is the number of distinct pages and
+cache sets a wave touches, not its arithmetic and not its bytes (`halo_moe_mxfp4.hip` has the
+measurements). A real-text pass hands the aux card about 12000 of its 40960 routed rows, over 310
+experts and 920 sixteen-row tiles, very unevenly (`RADIANCE_AUX_LIVE_LOG=1` prints it a pass;
+`HALO_PERF_ZIPF=8` deals the isolated bench the same way, and the bench's exponents are the
+checkpoint's 119..122, where no group takes the software fold). The kernel therefore holds a ROW
+of the tile in a lane -- the weights are the WMMA's A operand -- and four column tiles in a wave:
+one gather of the sixteen activation rows serves 64 columns, and a row's sums are stored 128
+contiguous bytes at a time. 9.7 + 10.3 ms a pass for the two projections became 7.0 + 6.8.
+
+Things that did not help, so they need not be tried again: more rows of a run a wave (the weights
+read once for two tiles), LDS as a staging area for the rows (slower than the gather it saves),
+loads issued a 64 of K ahead of their use, huge-page host memory for the planes, and a 128 of K
+split in smaller loads (a wave must compute at least eight WMMA steps between two waits).
+
 ## Environment variables
 
 All of these are fork-only. Defaults are what the fleet runs.
@@ -196,6 +234,8 @@ All of these are fork-only. Defaults are what the fleet runs.
 | `RADIANCE_AUX_ADAPT_VERBOSE` | unset | Logs, every 10 s, the rank card's share of routed rows a split layer and how many slots hold 90% of each layer's recent routing. |
 | `RADIANCE_AUX_SPLIT_LAYERS` | unset | `mistrallarge5`: the split a MoE layer (comma separated, multiples of 4, at most layers x `aux-split` in all). NemoChonk-Nano's first six MoE layers route far more widely than the rest (90% of the rows need about 300 slots there, 50-150 further on); a split that follows it evens the shares (83-95% everywhere instead of 63-98%) but measured no faster, generation being bound by the rank's card. |
 | `RADIANCE_AUX_LIVE_ROWS` | `256` | Tokens from which a pass issues the aux chain over its live rows only. `0` turns it off. |
+| `RADIANCE_AUX_TILED` | unset | `mistrallarge5`: `1` puts the aux card's down experts in the tiled order (above). Needs an aux kernel library whose `moe_gemm_q` takes `w_tiled` (libhalo). |
+| `RADIANCE_AUX_LIVE_LOG` | unset | Logs, for every pass that reads its live count, what the aux card's GEMMs are handed: live rows, experts touched, sixteen-row tiles, the longest run. |
 | `RADIANCE_AUXPIPE_OFF` | unset | Turns off the pipelined prefill (two pieces per step, so the cards overlap). For debugging. |
 | `RADIANCE_AUXPIPE_NOQP` / `RADIANCE_AUXPIPE_NOPRE` | unset | Turn off per-piece attention, or the early projections, in the aux pipe. For debugging. |
 | `RADIANCE_AUX_MOE_OFF` | unset | Keeps the aux device loaded but runs the MoE on the rank's card. For debugging. |
@@ -271,6 +311,18 @@ An aux op is issued on lane 2, the aux card's stream. Buffers the aux card reads
 domain, because it never reads the rank's VRAM.
 
 ## Kernel checks
+
+The aux card's expert GEMM alone, as a split layer's pass deals it (rows, live rows, experts):
+
+```sh
+HALO_PERF_ZIPF=8 build/bin/halo_selftest kernels/libhalo.so --perfmxmoe 370 12000 12000 30   # a prefill pass's share
+build/bin/halo_selftest kernels/libhalo.so --perfmxmoe 360 50 14 200                        # a decode step's
+```
+
+`HALO_PERF_WTILED=1` hands it the experts in the tiled order, `HALO_PERF_PAD[_A|_Y|_W]=bytes` spaces
+the rows of the activation, output and weight planes, `HALO_PERF_E8M0=base,span` moves the exponent
+bytes (`122,8` reaches past 1, where every partial tile folds in software: three times slower, and
+not what the checkpoint holds), `HALO_PERF_HUGE=1` puts the planes in huge-page host memory.
 
 Upstream folded libhalo's selftest into `r4d_selftest` (`bin/halo_selftest` is a symlink to it). The
 fork's old `--moetp1 --perfmoeiqr` shape, Flash-Next's whole-expert gate_up as the aux card runs it,

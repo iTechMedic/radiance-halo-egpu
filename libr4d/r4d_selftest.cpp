@@ -22522,7 +22522,8 @@ static void quant_act_fp8_check(const Plugin& pl, const char* row_name, int64_t 
 
 static void mx_experts_check(const Plugin& pl, int M, int parts, bool pooled, const char* order,
                              int model_shape = 0, bool exceptional = false, int NE = 3, int top = 2,
-                             bool holes = false, int a_group = 128, int custom_k = 0) {
+                             bool holes = false, int a_group = 128, int custom_k = 0,
+                             bool tiled = false) {
     const char* name = "moe_gemm_mxfp4a8";
     const auto* row = find(pl, name);
     if (!row || !g_plugin) { ok(name, false, "row or plugin path absent"); return; }
@@ -22576,6 +22577,22 @@ static void mx_experts_check(const Plugin& pl, int M, int parts, bool pooled, co
         }
         hw[q].push_back(weights[(size_t)e].data());
         hs[q].push_back(scales[(size_t)e].data());
+        /* `tiled`: the card is handed the planes in the tiled order (`w_tiled`), sixteen rows
+         * interleaved 64 bytes of codes and 4 of exponents (a 128 of K) at a time; the oracle
+         * keeps the source order. */
+        std::vector<uint8_t> tw, tsc;
+        if (tiled) {
+            auto tile = [&](const std::vector<uint8_t>& v, size_t row, size_t piece) {
+                std::vector<uint8_t> o(v.size());
+                for (size_t n = 0; n < (size_t)N[q]; ++n)
+                    for (size_t j = 0; j < row / piece; ++j)
+                        std::memcpy(&o[(n / 16) * 16 * row + j * 16 * piece + (n % 16) * piece],
+                                    &v[n * row + j * piece], piece);
+                return o;
+            };
+            tw = tile(weights[(size_t)e], (size_t)K[q] / 2, 64);
+            tsc = tile(scales[(size_t)e], (size_t)K[q] / 32, 4);
+        }
         auto upload = [&](std::vector<uint8_t>& source) -> void* {
             if (pooled && e == 0) {
                 void *h = nullptr, *d = nullptr;
@@ -22598,8 +22615,8 @@ static void mx_experts_check(const Plugin& pl, int M, int parts, bool pooled, co
             }
             return d;
         };
-        dw[q].push_back(upload(weights[(size_t)e]));
-        ds[q].push_back(upload(scales[(size_t)e]));
+        dw[q].push_back(upload(tiled ? tw : weights[(size_t)e]));
+        ds[q].push_back(upload(tiled ? tsc : scales[(size_t)e]));
     }
     ok("MXFP4 expert storage allocation", memory_ok);
     if (!memory_ok) {
@@ -22650,7 +22667,9 @@ static void mx_experts_check(const Plugin& pl, int M, int parts, bool pooled, co
     args.world_size = 1;
     const int rc = oracle->launch(&args, nullptr);
     ok("MXFP4 grouped host oracle", rc == RAD_OK);
+    if (tiled) ps.push_back(PI("w_tiled", 1));
     if (rc == RAD_OK) run_case(row, dt, ps);
+    if (tiled) ps.pop_back();
     auto got = dget<uint8_t>(dy, ybytes + 256);
     bool match = rc == RAD_OK, guards = true;
     for (size_t i = 0; i < 128; ++i)
@@ -22670,8 +22689,8 @@ static void mx_experts_check(const Plugin& pl, int M, int parts, bool pooled, co
                                                                0.004f + 0.008f * std::fabs(want));
             }
         }
-    ok(fmt("MXFP4 M=%d N=%d K=%d parts=%d pooled=%d %s exceptional=%d holes=%d experts=%d top=%d ag=%d",
-           M, OUT, NK, parts, pooled, order, exceptional, holes, NE, top, a_group)
+    ok(fmt("MXFP4 M=%d N=%d K=%d parts=%d pooled=%d %s exceptional=%d holes=%d experts=%d top=%d ag=%d%s",
+           M, OUT, NK, parts, pooled, order, exceptional, holes, NE, top, a_group, tiled ? " tiled" : "")
            .c_str(), match);
     ok("MXFP4 grouped output red zones and pitch", guards);
     RadEncoding enc{};
@@ -22737,22 +22756,36 @@ static void mx_moe_perf(const Plugin& pl, int NE, int T0, int LIVE, int iters) {
         const int N = shape ? 768 : 4096, K = shape ? 4096 : 768;
         const bool sorted_a = shape == 1;
         const int AR = sorted_a ? T0 : M, ag = 32;
-        std::vector<uint8_t> av((size_t)AR * K);
+        /* HALO_PERF_PAD=bytes: the rows of the activation, output and weight planes that far
+         * apart beyond their width, so that sixteen of them are not a power of two apart. */
+        const char* pad_e = std::getenv("HALO_PERF_PAD");
+        const int pad = pad_e ? std::atoi(pad_e) & ~1 : 0;
+        auto padof = [&](const char* name) { const char* e = std::getenv(name); return e ? std::atoi(e) & ~1 : pad; };
+        const int pad_a = padof("HALO_PERF_PAD_A"), pad_y = padof("HALO_PERF_PAD_Y"), pad_w = padof("HALO_PERF_PAD_W");
+        const size_t ASTR = (size_t)K + (size_t)pad_a;
+        std::vector<uint8_t> av((size_t)AR * ASTR);
         std::vector<float> asc((size_t)AR * (K / ag));
         for (int r = 0; r < AR; ++r) {
             for (int k = 0; k < K; ++k)
-                av[(size_t)r * K + k] = rad_f32_to_fp8e4m3((float)((int)(st_mix32(r * K + k) % 33) - 16) / 4);
+                av[(size_t)r * ASTR + k] = rad_f32_to_fp8e4m3((float)((int)(st_mix32(r * K + k) % 33) - 16) / 4);
             for (int g = 0; g < K / ag; ++g) asc[(size_t)r * (K / ag) + g] = 0.003f * (1 + (r + g) % 5);
         }
         std::vector<void*> dw[2], ds[2];
-        std::vector<uint8_t> wbuf((size_t)N * K / 2), sbuf((size_t)N * K / 32);
+        std::vector<uint8_t> wbuf((size_t)N * (K / 2 + pad_w)), sbuf((size_t)N * K / 32);
         bool mem = true;
+        /* The exponent bytes: NemoChonk-Nano's routed experts hold 119..122 (2^-8..2^-5), where no
+         * group takes the exact fold. HALO_PERF_E8M0=base,span moves them (122,8 reaches past 1,
+         * and every partial tile then folds in software). */
+        unsigned e8base = 119, e8span = 4;
+        if (const char* e8 = std::getenv("HALO_PERF_E8M0")) std::sscanf(e8, "%u,%u", &e8base, &e8span);
+        if (!e8span) e8span = 1;
         /* HALO_PERF_HOSTW: the expert planes in pinned host memory, as the aux device reads them
          * in the server (1: hipHostMalloc; 2: private huge-page-advised memory, registered). */
         const char* hw_e = std::getenv("HALO_PERF_HOSTW");
         const int hostw = hw_e ? std::atoi(hw_e) : 0;
         char* hbase = nullptr;
         size_t hoff = 0;
+        const bool wtiled = std::getenv("HALO_PERF_WTILED") != nullptr && !pad_w;
         const size_t hstride = (wbuf.size() + sbuf.size() + 4095) & ~(size_t)4095;
         if (hostw) {
             const size_t len = (hstride * (size_t)NE + ((size_t)2 << 20) - 1) & ~(((size_t)2 << 20) - 1);
@@ -22773,7 +22806,21 @@ static void mx_moe_perf(const Plugin& pl, int NE, int T0, int LIVE, int iters) {
         }
         for (int e = 0; e < NE && mem; ++e) {
             for (size_t i = 0; i < wbuf.size(); ++i) wbuf[i] = (uint8_t)st_mix32((uint32_t)(i + e * 1879));
-            for (size_t i = 0; i < sbuf.size(); ++i) sbuf[i] = (uint8_t)(122 + st_mix32((uint32_t)(i + e * 271)) % 8);
+            for (size_t i = 0; i < sbuf.size(); ++i) sbuf[i] = (uint8_t)(e8base + st_mix32((uint32_t)(i + e * 271)) % e8span);
+            if (wtiled) {
+                /* The tiled order: sixteen rows interleaved, 64 bytes of codes and 4 of
+                 * exponents (a 128 of K) at a time. */
+                auto tile = [&](std::vector<uint8_t>& v, size_t row, size_t piece) {
+                    std::vector<uint8_t> o(v.size());
+                    for (size_t n = 0; n < (size_t)N; ++n)
+                        for (size_t j = 0; j < row / piece; ++j)
+                            std::memcpy(&o[(n / 16) * 16 * row + j * 16 * piece + (n % 16) * piece],
+                                        &v[n * row + j * piece], piece);
+                    v.swap(o);
+                };
+                tile(wbuf, (size_t)K / 2, 64);
+                tile(sbuf, (size_t)K / 32, 4);
+            }
             void* w = nullptr, *sc = nullptr;
             if (hostw) {
                 w = hbase + hoff;
@@ -22795,6 +22842,22 @@ static void mx_moe_perf(const Plugin& pl, int NE, int T0, int LIVE, int iters) {
         for (int v = 0; v < VAR; ++v) {
             std::vector<int> live((size_t)NE, 0);
             int placed = 0;
+            /* HALO_PERF_ZIPF=c: the rows dealt as a split layer's prefill pass deals them, an
+             * expert's share 1 / (rank + c) over five sixths of the table (c = 8: 12000 rows of
+             * 370 experts are about 310 touched, 920 sixteen-row tiles, the largest run 400 --
+             * NemoChonk-Nano's real-text passes on the aux card). */
+            const char* zipf_e = std::getenv("HALO_PERF_ZIPF");
+            if (zipf_e && LIVE > NE) {
+                const int hot = NE * 5 / 6;
+                std::vector<double> cum((size_t)hot);
+                double acc = 0;
+                for (int i = 0; i < hot; ++i) { acc += 1.0 / (i + std::atof(zipf_e)); cum[(size_t)i] = acc; }
+                for (uint32_t i = 0; placed < LIVE; ++i, ++placed) {
+                    const double u = (double)st_mix32(i * 2654435761u + (uint32_t)v * 97u + 13u) / 4294967296.0 * acc;
+                    const int rank = (int)(std::lower_bound(cum.begin(), cum.end(), u) - cum.begin());
+                    ++live[(size_t)(((long)std::min(rank, hot - 1) * 131 + v * 7) % NE)];
+                }
+            } else
             for (uint32_t i = 0; placed < LIVE; ++i) {
                 const int e = (int)(st_mix32(i * 2654435761u + (uint32_t)v * 97u + 13u) % (uint32_t)NE);
                 if (LIVE > NE || !live[(size_t)e]) { ++live[(size_t)e]; ++placed; }
@@ -22812,7 +22875,30 @@ static void mx_moe_perf(const Plugin& pl, int NE, int T0, int LIVE, int iters) {
         }
         void* d_a = dput(av), *d_s = dput(asc);
         void* d_w0 = dput(dw[0]), *d_s0 = dput(ds[0]), *d_w1 = dput(dw[1]), *d_s1 = dput(ds[1]);
-        void* d_y = dalloc((size_t)T0 * N * 2);
+        /* HALO_PERF_HUGE=1: the output and activation planes in 2 MiB-aligned, huge-page-advised
+         * host memory, registered -- what the card's page table can map with 2 MiB entries. */
+        auto huge = [](size_t bytes) -> void* {
+            const size_t len = (bytes + ((size_t)2 << 20) - 1) & ~(((size_t)2 << 20) - 1);
+            void* mm = ::mmap(nullptr, len + ((size_t)2 << 20), PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mm == MAP_FAILED) return nullptr;
+            char* at = (char*)(((uintptr_t)mm + ((uintptr_t)2 << 20) - 1) & ~(((uintptr_t)2 << 20) - 1));
+            ::madvise(at, len, MADV_HUGEPAGE);
+            std::memset(at, 0, len);
+            return hipHostRegister(at, len, 0) == hipSuccess ? at : nullptr;
+        };
+        const bool hugey = std::getenv("HALO_PERF_HUGE") != nullptr;
+        void* d_y = hugey ? huge((size_t)T0 * (N * 2 + pad_y)) : dalloc((size_t)T0 * (N * 2 + pad_y));
+        if (hugey) {
+            void* ha = huge(av.size());
+            void* hs = huge(asc.size() * 4);
+            if (ha && hs) {
+                std::memcpy(ha, av.data(), av.size());
+                std::memcpy(hs, asc.data(), asc.size() * 4);
+                d_a = ha;
+                d_s = hs;
+            }
+        }
         if (!d_a || !d_s || !d_w0 || !d_s0 || !d_w1 || !d_s1 || !d_y) { std::printf("--perfmxmoe: hipMalloc failed\n"); return; }
         std::vector<RadTensor> ts = { T(d_a, RAD_F8E4M3, { AR, K }), T(d_s, RAD_F32, { AR, K / ag }),
             T(d_w0, RAD_FP4E2M1, { (NE + 1) / 2, N, K }), T(d_s0, RAD_E8M0, { (NE + 1) / 2, N, K / 32 }),
@@ -22820,9 +22906,12 @@ static void mx_moe_perf(const Plugin& pl, int NE, int T0, int LIVE, int iters) {
             T(d_w1, RAD_FP4E2M1, { NE / 2, N, K }), T(d_s1, RAD_E8M0, { NE / 2, N, K / 32 }),
             T(d_y, RAD_BF16, { T0, N }) };
         for (int i : { 2, 3, 6, 7 }) ts[(size_t)i].stride[0] = 0;
+        ts[0].stride[0] = (int64_t)ASTR;
+        ts[8].stride[0] = N + pad_y / 2;
+        ts[2].stride[1] = ts[6].stride[1] = K + 2 * pad_w;
         std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("N_odd", N), PI("K_odd", K),
             PI("n_expert", NE), PI("top_k", top), PI("parts", 1), PI("group", 128),
-            PS("a_order", sorted_a ? "sorted" : "token"), PS("dtype", "mxfp4a8"), PI("a_group", ag) };
+            PS("a_order", sorted_a ? "sorted" : "token"), PS("dtype", "mxfp4a8"), PI("a_group", ag), PI("w_tiled", wtiled ? 1 : 0) };
         RadArgs a = make_args(ts, ps);
         const int rc = row->launch(&a, nullptr);
         if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
@@ -41661,6 +41750,18 @@ static void device_phase(const Plugin& pl) {
         mx_experts_check(pl, 1, 1, false, "sorted", 8, false, 512, 10, false, 32);
         mx_experts_check(pl, 4, 1, true, "sorted", 8, false, 512, 10, true, 32);
         mx_experts_check(pl, 64, 1, false, "sorted", 8, false, 512, 10, false, 32);
+        /* The same at 120 tokens (1200 routed rows: past two rows an expert, the tile kernel),
+         * and the experts in the tiled order at every height, with holes, exceptional exponents
+         * and a host-mapped plane among them. */
+        mx_experts_check(pl, 120, 1, false, "token", 7, false, 512, 10, true, 32);
+        mx_experts_check(pl, 120, 1, true, "sorted", 8, false, 512, 10, true, 32);
+        for (int m : { 1, 4, 64, 120 }) {
+            mx_experts_check(pl, m, 1, m == 4, "token", 7, false, 512, 10, m != 1, 32, 0, true);
+            mx_experts_check(pl, m, 1, m == 4, "sorted", 8, false, 512, 10, m != 1, 32, 0, true);
+        }
+        mx_experts_check(pl, 257, 1, false, "sorted", 0, true, 3, 2, true, 128, 0, true);
+        mx_experts_check(pl, 300, 1, false, "sorted", 8, false, 40, 10, true, 32, 0, true);
+        mx_experts_check(pl, 300, 1, false, "sorted", 8, false, 40, 10, true, 32);
     }
     if (sel("relu2_clamped_bf16")) {
         for (int round : { 0, 1 }) {

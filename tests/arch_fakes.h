@@ -743,6 +743,7 @@ extern "C" int rad_aux_adapt_plan(RadCtx*, int, int64_t, int64_t, RadAuxSwap*, i
 extern "C" int rad_aux_adapt_weights(RadCtx*, rad_weight, rad_weight) { return RAD_OK; }
 extern "C" int rad_aux_adapt_rows(RadCtx*, rad_weight, int64_t, int64_t) { return RAD_OK; }
 extern "C" int rad_aux_adapt_commit(RadCtx*) { return 0; }
+extern "C" int rad_aux_tile(RadCtx*, const rad_weight*, int, int64_t, int64_t, int) { return 0; }
 extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
 extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return 0; }
 extern "C" int rad_cpu_tail_merge(RadCtx* c, rad_buf e, int64_t n) { (void)c; (void)e; (void)n; return RAD_OK; }

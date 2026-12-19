@@ -1774,6 +1774,9 @@ int rad_aux_adapt_rows(RadCtx* c, rad_weight w, int64_t i, int64_t j) {
     return c ? static_cast<rad::Ctx*>(c)->aux_adapt_rows(w, i, j) : RAD_E_INVAL;
 }
 int rad_aux_adapt_commit(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->aux_adapt_commit() : 0; }
+int rad_aux_tile(RadCtx* c, const rad_weight* ws, int n, int64_t rows, int64_t row_bytes, int piece) {
+    return c ? static_cast<rad::Ctx*>(c)->aux_tile(ws, n, rows, row_bytes, piece) : RAD_E_INVAL;
+}
 
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {
     return c ? static_cast<rad::Ctx*>(c)->weight_ptr(w) : nullptr;

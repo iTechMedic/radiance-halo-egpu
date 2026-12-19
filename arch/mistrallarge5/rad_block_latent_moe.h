@@ -288,6 +288,9 @@ struct NemoChonkMoe {
         /* Local (aux split): the rank's experts declared as fixed residents rather than movement
          * units, for adaptive placement (RADIANCE_AUX_ADAPT; NemoChonkMoe::aux_adapt). */
         bool    fixed_r = false;
+        /* Local (aux split, RADIANCE_AUX_TILED): the aux card's down experts in the tiled order
+         * (MoeQ::tiled_dn; NemoChonkMoe::aux_tile). */
+        bool    aux_tiled = false;
         /* A suffix for declare_wire's buffer names, so a second wire can be declared beside the
          * first (the MTP head's, which keeps its experts on the rank's card under a split). */
         const char* tag = "";
@@ -326,6 +329,7 @@ struct NemoChonkMoe {
     MoeQ              moe{};
     MoeQ              moe_r{};   /* local (aux split): the experts on the rank's card */
     mutable bool      claimed = false;   /* aux_adapt: the rank's expert weights were claimed */
+    mutable bool      tiled = false;     /* aux_tile: the aux card's down planes were rewritten */
     /* Local (aux split): this layer's slot order, set before declare() -- `experts` checkpoint
      * expert ids, slot s holding expert order[s], so the hottest go last, on the rank's card.
      * The router is read in that order. Null: slot s holds expert s. */
@@ -621,6 +625,7 @@ struct NemoChonkMoe {
             mi.cfg.expert_ids = order;
             mw.hin = w.lat_h;
             moe.aux = true;
+            moe.tiled_dn = cfg.aux_tiled;
             moe.rpart = &moe_r;
             RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, mi, false, false));
             /* The router read in slot order: declared row s is the checkpoint's row order[s], so
@@ -720,9 +725,33 @@ struct NemoChonkMoe {
         return RAD_OK;
     }
 
+    /* Local (aux split, the tiled order: rad_aux_tile in rad_runtime.h): once, ahead of the first
+     * pass, the aux card's down planes -- a 128 of K a piece: 64 bytes of codes, 4 of exponents --
+     * are rewritten the way its down GEMM was declared to read them. Returns the planes
+     * rewritten, or a negative status. */
+    int aux_tile(RadCtx* c) const {
+        if (tiled || cfg.aux_r <= 0 || !moe.aux || !moe.tiled_dn_on) return 0;
+        tiled = true;
+        int n = 0;
+        if (!moe.w_dn.empty()) {
+            const int rc = rad_aux_tile(c, moe.w_dn.data(), (int)moe.w_dn.size(), moe.dn_n,
+                                        moe.dn_k / 2, 64);
+            if (rc < 0) return rc;
+            n += rc;
+        }
+        if (!moe.w_dns.empty()) {
+            const int rc = rad_aux_tile(c, moe.w_dns.data(), (int)moe.w_dns.size(), moe.dn_n,
+                                        moe.dn_k / 32, 4);
+            if (rc < 0) return rc;
+            n += rc;
+        }
+        return n;
+    }
+
     /* Local (aux split, adaptive placement: rad_aux_adapt_* in rad_runtime.h): this layer's share
      * of a round. Each pair the core plans trades the two slots' expert planes (gate_up and down,
-     * codes and scales -- canonical MXFP4 on both cards, so the bytes move as they are) and the
+     * codes and scales -- canonical MXFP4 on the rank's card; the core translates a plane the aux
+     * card holds in the tiled order) and the
      * router's rows, which is what keeps "slots below the split on the aux card" true. `ids` is the
      * layer's slot order (checkpoint ids), updated with each pair, or null. Returns the exchanges
      * queued, or a negative status; nothing moves before rad_aux_adapt_commit. */
