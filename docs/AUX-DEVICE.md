@@ -134,6 +134,52 @@ plain bf16 experts (Flash-Next IQR-V4 keeps a few in layers 34, 44, 46 and 47) a
 whose experts are at mixed rates also needs each side of the split to keep each rate in one run of
 the order, or the layer is refused by name.
 
+### Adaptive placement (`RADIANCE_AUX_ADAPT=1`, `mistrallarge5`)
+
+A static order only helps as far as the traffic looks like the statistics it was made from. On
+NemoChonk-Nano a 152-expert order made from mixed prompts held 71% of the routed decode rows on its
+own sample and about 50% on a new prompt, while the best 152 experts *of that prompt* hold 90-100%
+in most layers. With `RADIANCE_AUX_ADAPT=1` the split follows the traffic:
+
+- The core keeps a decayed count of the rows each expert slot of a split layer was routed, from the
+  routing counts the heat engine already drains.
+- Ahead of a trunk pass it proposes exchanges: a hot slot of the aux card against a cold slot of the
+  rank's card. The plugin trades the two experts' planes (the bytes as they are: MXFP4 experts are
+  stored in their source layout on both cards) and the two router rows, so "slots below the split
+  run on the aux card" stays true and nothing else in the graph changes.
+- An exchange is two link transfers of one expert (about 1.3 ms on OCuLink x4), made between two
+  passes with both cards idle. They are budgeted: 6% of the time that passes, saved up to a
+  one-second burst, so a new prompt's hot experts cross at once and an alternating workload pays the
+  share and no more.
+
+The results are those of a server loaded with the same placement, bit for bit:
+`RADIANCE_AUX_ADAPT_DUMP=file` writes the current placement as a `RADIANCE_AUX_PERM` file after every
+round, and `RADIANCE_AUX_ADAPT_MAX=N` freezes it after N exchanges, which is how to check it. (Two
+*different* placements differ in the last bits: each card rounds its own partial sum.)
+
+Requirements, checked at run time (the exchanges turn themselves off with a warning otherwise):
+the rank card's routed experts are declared as fixed residents rather than movement units -- an
+exchange rewrites an expert where it is, and a unit the mover relocates has copies it would miss --
+so they must all fit beside the KV cache and the draft head's experts. `aux-split: auto` does not
+account for that yet; set it explicitly (140 on a 32 GB card at 4 x 262144 tokens of fp8 KV).
+
+Measured on NemoChonk-Nano-95B-A7B, R9700 + 8060S, 4 x 262144, fp8 KV, 4 draft tokens:
+
+| | static order, `aux-split` 152 | adaptive, `aux-split` 140 |
+|---|---|---|
+| decode | 53.9 t/s | 57-62 t/s once it has followed the prompt |
+| prefill, 35K of repetitive text | 1.78K t/s | 4.3K t/s |
+| prefill, 35K of documentation and code, alternating | 1.97K t/s | 2.3K rising to 3.3K t/s |
+
+### Live rows only on the aux card
+
+Independently of the placement, a pass of 256 tokens or more issues the aux card's chain over its
+live rows alone: the host waits for the rank card's scatter (`rad_lane_host_mark` /
+`rad_lane_host_wait`), reads the aux instance's row count, and sizes the two GEMMs and the gated
+quantiser to it. The rows the other card serves were a workgroup each to skip on gfx1151 (17 of the
+gate_up GEMM's 28 ms at 4096 tokens). Same results; prefill went from 1.78K to 2.12K t/s on the
+static order. `RADIANCE_AUX_LIVE_ROWS=N` moves the threshold, `0` turns it off.
+
 ## Environment variables
 
 All of these are fork-only. Defaults are what the fleet runs.
@@ -145,6 +191,11 @@ All of these are fork-only. Defaults are what the fleet runs.
 | `RADIANCE_MOE_PASS_ROWS` | `max-num-batched-tokens / 2` | Rows per MoE pass in the aux pipe (a multiple of 64). Wider passes read the aux experts less often per token. |
 | `RADIANCE_AUX_DMA_ROWS` | `64` | From this many rows up, the aux card's expert output is copied into VRAM by DMA on a separate lane instead of read over the link. `0` turns it off. |
 | `RADIANCE_AUX_R_EXPERTS` | unset | Older override for `aux-split` on `qwen4exp`. |
+| `RADIANCE_AUX_ADAPT` | unset | `1`: adaptive placement (above). `_HALF` (40960 selections), `_DECODE` (8), `_RATIO` (1.5), `_MIN` (64), `_MS` (400), `_SHARE` (0.06), `_BURST` (1000 ms) tune it; `_MAX` and `_DUMP` are for checking it. |
+| `RADIANCE_AUX_ADAPT_WANT` / `_URGENT` | `0.85` / `3` | The exchange budget's share grows by a tenth of itself for each point the rank card's recent share of routed rows is under `_WANT`, up to `_URGENT` times: generation after a change of workload recovers in two replies instead of four. |
+| `RADIANCE_AUX_ADAPT_VERBOSE` | unset | Logs, every 10 s, the rank card's share of routed rows a split layer and how many slots hold 90% of each layer's recent routing. |
+| `RADIANCE_AUX_SPLIT_LAYERS` | unset | `mistrallarge5`: the split a MoE layer (comma separated, multiples of 4, at most layers x `aux-split` in all). NemoChonk-Nano's first six MoE layers route far more widely than the rest (90% of the rows need about 300 slots there, 50-150 further on); a split that follows it evens the shares (83-95% everywhere instead of 63-98%) but measured no faster, generation being bound by the rank's card. |
+| `RADIANCE_AUX_LIVE_ROWS` | `256` | Tokens from which a pass issues the aux chain over its live rows only. `0` turns it off. |
 | `RADIANCE_AUXPIPE_OFF` | unset | Turns off the pipelined prefill (two pieces per step, so the cards overlap). For debugging. |
 | `RADIANCE_AUXPIPE_NOQP` / `RADIANCE_AUXPIPE_NOPRE` | unset | Turn off per-piece attention, or the early projections, in the aux pipe. For debugging. |
 | `RADIANCE_AUX_MOE_OFF` | unset | Keeps the aux device loaded but runs the MoE on the rank's card. For debugging. |

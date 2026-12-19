@@ -733,6 +733,16 @@ extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_b
 }
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
+/* Local (aux device): no host mark in the fakes, so MoeQ::pass_aux issues over every row. */
+extern "C" int rad_lane_host_mark(RadCtx*) { return RAD_E_STATE; }
+extern "C" int rad_lane_host_wait(RadCtx*) { return RAD_E_STATE; }
+/* Local (adaptive aux split): off in the fakes, so a plugin plans and moves nothing. */
+extern "C" int rad_aux_adapt_claim(RadCtx*, const rad_weight*, int) { return 0; }
+extern "C" int rad_aux_adapt_due(RadCtx*) { return 0; }
+extern "C" int rad_aux_adapt_plan(RadCtx*, int, int64_t, int64_t, RadAuxSwap*, int) { return 0; }
+extern "C" int rad_aux_adapt_weights(RadCtx*, rad_weight, rad_weight) { return RAD_OK; }
+extern "C" int rad_aux_adapt_rows(RadCtx*, rad_weight, int64_t, int64_t) { return RAD_OK; }
+extern "C" int rad_aux_adapt_commit(RadCtx*) { return 0; }
 extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
 extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return 0; }
 extern "C" int rad_cpu_tail_merge(RadCtx* c, rad_buf e, int64_t n) { (void)c; (void)e; (void)n; return RAD_OK; }

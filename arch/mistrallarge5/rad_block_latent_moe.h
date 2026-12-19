@@ -285,6 +285,9 @@ struct NemoChonkMoe {
          * projections, the norm and the shared expert stay on the rank's card. 0: no split.
          * One rank only: the latent all-reduce is not issued beside an aux device. */
         int64_t aux_r = 0;
+        /* Local (aux split): the rank's experts declared as fixed residents rather than movement
+         * units, for adaptive placement (RADIANCE_AUX_ADAPT; NemoChonkMoe::aux_adapt). */
+        bool    fixed_r = false;
         /* A suffix for declare_wire's buffer names, so a second wire can be declared beside the
          * first (the MTP head's, which keeps its experts on the rank's card under a split). */
         const char* tag = "";
@@ -322,6 +325,11 @@ struct NemoChonkMoe {
     NemoChonkRelu2Mlp shared{};
     MoeQ              moe{};
     MoeQ              moe_r{};   /* local (aux split): the experts on the rank's card */
+    mutable bool      claimed = false;   /* aux_adapt: the rank's expert weights were claimed */
+    /* Local (aux split): this layer's slot order, set before declare() -- `experts` checkpoint
+     * expert ids, slot s holding expert order[s], so the hottest go last, on the rank's card.
+     * The router is read in that order. Null: slot s holds expert s. */
+    const int32_t*    order = nullptr;
     rad_op            op_add = 0;
     /* all_reduce2 of the routed latent sum and the shared expert's partial, for steps of at most
      * `merged_rows` rows (0: none); taller steps take the two reductions on their own. */
@@ -610,19 +618,34 @@ struct NemoChonkMoe {
             const int64_t ne = ms.cfg.n_expert, nb = ne - cfg.aux_r;
             MoeQ::Src mi = ms;
             mi.cfg.n_expert = nb;
+            mi.cfg.expert_ids = order;
             mw.hin = w.lat_h;
             moe.aux = true;
             moe.rpart = &moe_r;
             RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, mi, false, false));
+            /* The router read in slot order: declared row s is the checkpoint's row order[s], so
+             * label s scores the expert slot s holds (the loader copies the rows). */
+            if (order) {
+                const GlmRouter& gr = moe.glm_router;
+                if (!gr.projection || !gr.correction) return RAD_E_INVAL;
+                RAD_ARCH_TRY(rad_weight_row_order(b, gr.projection, order, ne));
+                RAD_ARCH_TRY(rad_weight_row_order(b, gr.correction, order, ne));
+                if (gr.correction_vl_w)
+                    RAD_ARCH_TRY(rad_weight_row_order(b, gr.correction_vl_w, order, ne));
+            }
             MoeQ::Src mr = ms;
+            mr.cfg.expert_ids = order ? order + nb : nullptr;
             mr.router = nullptr;
             mr.router_bias = nullptr;
             mr.cfg.n_expert = cfg.aux_r;
             mr.cfg.expert_base = ms.cfg.expert_base + nb;
-            mr.cfg.probed_expert = mr.cfg.expert_base;
+            /* probed_expert stays the layer's: MoeQ compares it with checkpoint numbers. */
             mr.cfg.sigmoid_router = 0;
             mr.cfg.router_k = 0;     /* no router of its own, so no router input */
             mr.cfg.ext_router = 1;   /* routed by `moe` (Wire::ids, Wire::ew) */
+            /* Under adaptive placement the rank's experts are fixed residents, which an exchange
+             * needs (MoeQ::Config::fixed_experts). */
+            mr.cfg.fixed_experts = cfg.fixed_r ? 1 : 0;
             MoeQ::Wire wr = mw;
             wr.hin = ActQ{};         /* the rank's experts read the VRAM codes */
             wr.moe = 0;
@@ -695,6 +718,44 @@ struct NemoChonkMoe {
             if (!op_add) return RAD_E_INVAL;
         }
         return RAD_OK;
+    }
+
+    /* Local (aux split, adaptive placement: rad_aux_adapt_* in rad_runtime.h): this layer's share
+     * of a round. Each pair the core plans trades the two slots' expert planes (gate_up and down,
+     * codes and scales -- canonical MXFP4 on both cards, so the bytes move as they are) and the
+     * router's rows, which is what keeps "slots below the split on the aux card" true. `ids` is the
+     * layer's slot order (checkpoint ids), updated with each pair, or null. Returns the exchanges
+     * queued, or a negative status; nothing moves before rad_aux_adapt_commit. */
+    int aux_adapt(RadCtx* c, int max, int32_t* ids) const {
+        if (cfg.aux_r <= 0 || !moe.aux || max <= 0) return 0;
+        const int64_t nb = moe.c.n_expert, ne = nb + cfg.aux_r;
+        /* Once: every weight an exchange can rewrite on the rank's card is claimed, which turns
+         * the exchanges off where one is not a fixed resident. */
+        if (!claimed) {
+            claimed = true;
+            for (const std::vector<rad_weight>* v : { &moe_r.w_gu, &moe_r.w_gus, &moe_r.w_dn, &moe_r.w_dns })
+                if (!v->empty() && rad_aux_adapt_claim(c, v->data(), (int)v->size()) <= 0) return 0;
+        }
+        RadAuxSwap sw[16];
+        const int n = rad_aux_adapt_plan(c, layer, nb, ne, sw, max < 16 ? max : 16);
+        const GlmRouter& gr = moe.glm_router;
+        for (int k = 0; k < n; ++k) {
+            const size_t a = (size_t)sw[k].aux_slot, r = (size_t)(sw[k].rank_slot - nb);
+            const std::vector<rad_weight>* const pa[4] = { &moe.w_gu, &moe.w_gus, &moe.w_dn, &moe.w_dns };
+            const std::vector<rad_weight>* const pr[4] = { &moe_r.w_gu, &moe_r.w_gus, &moe_r.w_dn,
+                                                           &moe_r.w_dns };
+            for (int i = 0; i < 4; ++i) {
+                const rad_weight wa = a < pa[i]->size() ? (*pa[i])[a] : 0;
+                const rad_weight wr = r < pr[i]->size() ? (*pr[i])[r] : 0;
+                if (!wa && !wr) continue;
+                RAD_ARCH_TRY(rad_aux_adapt_weights(c, wa, wr));
+            }
+            for (rad_weight w : { gr.projection, gr.correction, gr.correction_vl_w })
+                if (w) RAD_ARCH_TRY(rad_aux_adapt_rows(c, w, sw[k].aux_slot, sw[k].rank_slot));
+            /* The slot order the layer was declared with (`order`), kept true. */
+            if (ids) std::swap(ids[sw[k].aux_slot], ids[sw[k].rank_slot]);
+        }
+        return n;
     }
 
     /* shortcut, in -> out (and sout), overwriting both. In declaration order. */

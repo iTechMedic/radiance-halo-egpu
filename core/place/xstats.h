@@ -178,6 +178,14 @@ public:
     int  init(const std::string& path, const XsMap& map, XsSnapshot info, double interval_s = 30.0);
     /* Null for a rank that counts nothing (every expert it holds a lower rank counts): its rank
      * thread then neither files steps nor drains for the tally. */
+    /* Local (adaptive aux split): slots `a` and `b` of `layer` traded experts on `rank`, so the
+     * ids their counts go to trade too. The caller holds that rank's tally mutex. */
+    void swap_ids(int rank, int layer, int a, int b) {
+        if (rank < 0 || rank >= map_.n_rank || layer < 0 || layer >= map_.n_layer) return;
+        std::vector<int32_t>& g = map_.gid[(size_t)rank][(size_t)layer];
+        if (a < 0 || b < 0 || (size_t)a >= g.size() || (size_t)b >= g.size()) return;
+        std::swap(g[(size_t)a], g[(size_t)b]);
+    }
     XsTally* tally(int rank) {
         return rank >= 0 && (size_t)rank < tallies_.size() && counts_on_[(size_t)rank]
                    ? tallies_[(size_t)rank].get() : nullptr;

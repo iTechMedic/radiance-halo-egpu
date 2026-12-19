@@ -31,6 +31,7 @@
 #include <deque>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 
 /* RadCtx is opaque in the ABI (rad_runtime.h only forward-declares it). Completing it as an empty
  * base makes the C handle to C++ object conversion a well-defined static_cast. */
@@ -427,6 +428,27 @@ public:
      * whole). The router rewrites it every pass before the layer's first expert op, so a copy on
      * the compute stream at the stager's trigger sees the counts of the rows about to run. */
     const int32_t*    route_counts_device(int layer, int64_t* n_expert) const;
+
+    /* ---------------------------------------------------------- local: adaptive aux split
+     * rad_aux_adapt_* in rad_runtime.h. `observe` takes a landed routing histogram of `layer`
+     * (the engine's drain, Engine::tiering_dispatch); the rest are the plugin's calls. */
+    /* Turns the exchanges off for good, with the reason logged once. */
+    void aux_adapt_stop(const std::string& why);
+    /* By weight: 1 for a fixed resident of the card (the engine's, from the placement plan). */
+    void aux_adapt_fixed(std::vector<uint8_t> fixed) { aux_adapt_.fixed = std::move(fixed); }
+    int  aux_adapt_claim(const rad_weight* ws, int n);
+    int  lane_host_mark();
+    int  lane_host_wait();
+    bool aux_adapt_on() { if (!aux_adapt_.inited) aux_adapt_init(); return aux_adapt_.on; }
+    void aux_adapt_observe(int layer, const int32_t* h, int64_t n, float weight);
+    int  aux_adapt_due();
+    int  aux_adapt_plan(int layer, int64_t nb, int64_t ne, RadAuxSwap* out, int max);
+    int  aux_adapt_weights(rad_weight aux_w, rad_weight rank_w);
+    int  aux_adapt_rows(rad_weight w, int64_t i, int64_t j);
+    int  aux_adapt_commit();
+    /* The exchanges planned since the last call, for a tally keyed by slot (--expert-stats). */
+    struct AuxSwapRec { int32_t layer, aux_slot, rank_slot; };
+    void aux_adapt_take_swaps(std::vector<AuxSwapRec>* out) { out->swap(aux_adapt_.log); aux_adapt_.log.clear(); }
 
     /* ---------------------------------------------------------- the placement seam */
     /* Change an op's execution site. Refuses with RAD_E_NOKERNEL, naming op and band, if the
@@ -910,8 +932,54 @@ private:
     /* Local (aux device): its stream, system-scope join events per lane, and its scratch, pinned
      * host memory both cards address (Program::aux_scratch_bytes). wgp_count of the aux card. */
     RadStream aux_stream_   = nullptr;
+    /* Local: adaptive aux split (rad_aux_adapt_*). `heat` is [layer][slot], the decayed routed
+     * rows; `nb` the layer's split as its last plan named it (0: not a split layer yet). */
+    struct AuxAdapt {
+        bool   on = false, inited = false;
+        float  half_life = 40960.f;     /* selections a count halves over */
+        float  decode_gain = 8.f;       /* the weight of a decode-sized pass's rows */
+        float  ratio = 1.5f, min_gain = 64.f;
+        int    interval_ms = 400;
+        /* The time exchanges may take: `share` of the time that passes, saved up to `burst_ms`.
+         * `cost_ms` is what one took, a running mean. */
+        float  share = 0.06f, burst_ms = 1000.f, budget_ms = 0.f, cost_ms = 1.3f;
+        /* The rank card's recent share of routed rows (a mean over about the last 4000 rows):
+         * below `want` the budget's share grows, up to `urgent` times, since a placement that far
+         * off costs more than the exchanges that mend it. */
+        double recent_all = 0, recent_rank = 0;
+        float  want = 0.85f, urgent = 3.f;
+        int    round_left = 0;          /* exchanges the round being planned may still take */
+        int    split_layers = 0, round_layers = 0;
+        int64_t ne = 0;
+        std::vector<float>   heat;
+        std::vector<int32_t> nb;
+        uint64_t obs = 0;               /* histograms since the last round */
+        int64_t  t_last_ms = 0;
+        /* the round being built */
+        struct Xw { void* host; void* dev; int64_t bytes; };
+        struct Xr { void* a; void* b; int64_t bytes; };
+        std::vector<Xw> xw;
+        std::vector<Xr> xr;
+        std::unordered_set<const void*> named;
+        std::vector<uint8_t> fixed;     /* by weight: a fixed resident of the card */
+        std::vector<uint8_t> claimed;   /* by weight: rad_aux_adapt_claim named it */
+        int    planned = 0;
+        uint64_t max_swaps = 0;         /* RADIANCE_AUX_ADAPT_MAX, 0 for no bound */
+        void*  tmp = nullptr;           /* pinned host staging */
+        int64_t tmp_bytes = 0;
+        /* counters, for the log line */
+        uint64_t rounds = 0, swaps = 0;
+        double   sel_all = 0, sel_rank = 0, ms_moved = 0;
+        std::vector<double> lay_all, lay_rank;   /* the same a layer, for the log line */
+        int64_t  t_log_ms = 0;
+        std::vector<AuxSwapRec> log;
+    } aux_adapt_;
+    void aux_adapt_init();
+    int  aux_adapt_flush();
     RadEvent  aux_ev_[3]    = { nullptr, nullptr, nullptr };
     RadEvent  mark_ev_[RAD_LANE_MARKS] = {};   /* rad_lane_mark, system scope */
+    RadEvent  host_mark_ev_ = nullptr;         /* rad_lane_host_mark, a host-wait event */
+    bool      host_mark_set_ = false;
     void*     aux_scratch_  = nullptr;
     void*     aux_arena_    = nullptr;   /* mirror of the host arena on the aux card (aux_local) */
     std::vector<uint8_t> buf_aux_;       /* per handle: an aux-local buffer */

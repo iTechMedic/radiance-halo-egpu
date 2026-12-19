@@ -385,6 +385,12 @@ struct Model {
     /* Local (aux split): the MTP head's own wire and config; its experts stay on the rank's card. */
     NemoChonkMoe::Wire   mtp_moe_wire{};
     NemoChonkMoe::Config mtp_moe_cfg{};
+    /* Local (aux split, RADIANCE_AUX_PERM): a slot order for each MoE layer, in layer order
+     * (NemoChonkMoe::order); empty without a file. */
+    std::vector<std::vector<int32_t>> perm;
+    /* Local (aux split, RADIANCE_AUX_SPLIT_LAYERS): the rank card's experts a MoE layer, in layer
+     * order; empty for the same count everywhere (moe_cfg.aux_r). */
+    std::vector<int64_t> split_layers;
     NemoChonkFfnShape    moe_shape{};
     /* An int8 trunk (i8 codes, a scale per 128 or IQ8R's 256 of K), from the first dense FFN's w2;
      * a bf16 trunk sets Geom::w_bf16 instead. */
@@ -723,6 +729,74 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         (long long)s.moe.experts - 1);
         }
     }
+    /* RADIANCE_AUX_SPLIT_LAYERS: the split a MoE layer, comma separated in layer order, for the
+     * same memory as the one count -- routing is more spread in some layers than in others (the
+     * first of NemoChonk-Nano's), and a slot there holds more rows than one where 100 experts take
+     * nearly all. Each a multiple of 4; their sum at most layers * aux-split. */
+    m.split_layers.clear();
+    if (m.moe_cfg.aux_r > 0) {
+        const char* sl = std::getenv("RADIANCE_AUX_SPLIT_LAYERS");
+        if (sl && *sl) {
+            std::vector<int64_t> v;
+            int64_t sum = 0;
+            bool ok = true;
+            for (const char* q = sl; ok && *q;) {
+                char* end = nullptr;
+                const long long x = std::strtoll(q, &end, 10);
+                ok = end != q && x >= 4 && x % 4 == 0 && x <= (long long)s.moe.experts - 4;
+                if (ok) { v.push_back(x); sum += x; q = *end == ',' ? end + 1 : end; ok = *end == ',' || !*end; }
+            }
+            if (ok && (int)v.size() == s.n_moe && sum <= (int64_t)s.n_moe * m.moe_cfg.aux_r) {
+                m.split_layers = std::move(v);
+                if (ctx->rank == 0 && !ctx->shape_probe)
+                    fprintf(stderr, "radiance: mistrallarge5: aux split -- a count a layer by "
+                                    "RADIANCE_AUX_SPLIT_LAYERS (%lld experts on the rank's card in "
+                                    "all, of the %lld the one count gives)\n", (long long)sum,
+                            (long long)((int64_t)s.n_moe * m.moe_cfg.aux_r));
+            } else {
+                fprintf(stderr, "radiance: mistrallarge5: RADIANCE_AUX_SPLIT_LAYERS: want %d counts, "
+                                "each a multiple of 4 in [4, %lld], %lld in all at most; ignored\n",
+                        s.n_moe, (long long)s.moe.experts - 4,
+                        (long long)((int64_t)s.n_moe * m.moe_cfg.aux_r));
+            }
+        }
+    }
+    /* RADIANCE_AUX_ADAPT: the rank's routed experts as fixed residents (Config::fixed_r). */
+    {
+        const char* ad = std::getenv("RADIANCE_AUX_ADAPT");
+        m.moe_cfg.fixed_r = m.moe_cfg.aux_r > 0 && ad && *ad && *ad != '0';
+    }
+    /* RADIANCE_AUX_PERM: one line a MoE layer, in layer order, of the layer's checkpoint expert
+     * ids in slot order, coldest first -- the last aux_r slots are the rank's card's. */
+    m.perm.clear();
+    if (m.moe_cfg.aux_r > 0) {
+        const char* pf = std::getenv("RADIANCE_AUX_PERM");
+        if (pf && *pf) {
+            FILE* f = std::fopen(pf, "r");
+            bool ok = f != nullptr;
+            const int64_t ne = s.moe.experts;
+            for (int l = 0; ok && l < s.n_moe; ++l) {
+                std::vector<int32_t> row((size_t)ne);
+                std::vector<char> seen((size_t)ne, 0);
+                for (int64_t e = 0; ok && e < ne; ++e) {
+                    int v2 = -1;
+                    ok = std::fscanf(f, "%d", &v2) == 1 && v2 >= 0 && v2 < ne && !seen[(size_t)v2];
+                    if (ok) { row[(size_t)e] = v2; seen[(size_t)v2] = 1; }
+                }
+                if (ok) m.perm.push_back(std::move(row));
+            }
+            if (f) std::fclose(f);
+            if (!ok) {
+                fprintf(stderr, "radiance: mistrallarge5: RADIANCE_AUX_PERM %s: want %d lines of a "
+                                "permutation of 0..%lld; ignored\n", pf, s.n_moe,
+                        (long long)ne - 1);
+                m.perm.clear();
+            } else if (ctx->rank == 0 && !ctx->shape_probe) {
+                fprintf(stderr, "radiance: mistrallarge5: aux split -- expert placement by %s "
+                                "(hottest on the rank's card)\n", pf);
+            }
+        }
+    }
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
@@ -832,7 +906,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             /* The routed update arrives summed (its latent all-reduce); the shared one is the
              * rank's partial until the junction. */
-            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, j, m.moe_shape, m.moe_cfg, m.moe_wire,
+            NemoChonkMoe::Config lay_cfg{};
+            {
+                size_t mi = 0;   /* this layer's place among the MoE layers */
+                for (const Layer* q = m.layers.data(); q < &lay; ++q) mi += q->bl.ffn == 'E';
+                lay.moe.order = mi < m.perm.size() ? m.perm[mi].data() : nullptr;
+                lay_cfg = m.moe_cfg;
+                if (mi < m.split_layers.size()) lay_cfg.aux_r = m.split_layers[mi];
+            }
+            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, j, m.moe_shape, lay_cfg, m.moe_wire,
                                          nm.ckpt("layers.%d", j)));
             u2 = m.moe_wire.sout;
         }
@@ -913,6 +995,36 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (!m.inject.ok(batch, T)) {
         rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
         return;
+    }
+    /* Local (aux split, adaptive placement): ahead of a trunk pass, the experts the split's two
+     * cards should trade (NemoChonkMoe::aux_adapt); the core's budget bounds the round. Fewer a
+     * layer at decode, where a round is a pause between two tokens. */
+    if (m.moe_cfg.aux_r > 0 && rad_aux_adapt_due(c)) {
+        const int per = batch->phase == RAD_PHASE_PREFILL ? 16 : 2;
+        int rc = 0;
+        size_t mi = 0;
+        for (const Layer& l : m.layers) {
+            if (!l.bl.ffn || l.bl.ffn == '-') continue;
+            if (rc >= 0) rc = l.moe.aux_adapt(c, per, mi < m.perm.size() ? m.perm[mi].data() : nullptr);
+            ++mi;
+        }
+        const int done = rad_aux_adapt_commit(c);
+        if (rc < 0 || done < 0) {
+            rad_step_fail(c, "mistrallarge5: an adaptive exchange of routed experts failed");
+            return;
+        }
+        /* RADIANCE_AUX_ADAPT_DUMP: the placement after each round, as a RADIANCE_AUX_PERM file --
+         * a server loaded with it holds every expert where this one does now. */
+        static const char* dump = std::getenv("RADIANCE_AUX_ADAPT_DUMP");
+        if (done > 0 && dump && *dump && !m.perm.empty()) {
+            if (FILE* f = std::fopen(dump, "w")) {
+                for (const std::vector<int32_t>& row : m.perm) {
+                    for (size_t e = 0; e < row.size(); ++e) std::fprintf(f, e ? " %d" : "%d", row[e]);
+                    std::fputc('\n', f);
+                }
+                std::fclose(f);
+            }
+        }
     }
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
                 brows(m.embd, T));

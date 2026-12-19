@@ -360,6 +360,10 @@ struct MoeQ {
          * declares no router, no selection and none of their fused forms; the scatter starts the
          * routed arm. Not with `sigmoid_router`. */
         int     ext_router   = 0;
+        /* Local (aux split, adaptive placement): this instance's experts are fixed residents of the
+         * card (RAD_ACCESS_PER_TOKEN), not movement units: an exchange (rad_aux_adapt_weights) rewrites
+         * an expert where it is, which is exact only for a weight with one copy at one address. */
+        int    fixed_experts = 0;
         /* SiTU experts (ERNIE-5.5's SituAndMul, beta 4 and linear_beta 25): situ_mul then
          * quant_act_fp8 between the GEMMs (GateQuant's "situ"), for the routed arm and a shared
          * one. Unclamped and gated. */
@@ -786,9 +790,11 @@ struct MoeQ {
     /* The quantised routed GEMMs of one projection (`which`: 0 gate_up, 1 down), one launch a
      * cohort, over the pass's routing planes `srt` and `eof` (pass() gives Wire::sorted and
      * Wire::eoff; pass_aux the pair its `par` picks). `sp`: the `split` operand, or null. */
+    /* `srows`: the sorted rows the GEMM walks, 0 for the pass's rows * top_k (pass_aux gives the
+     * live ones, a whole number of top_k). */
     void issue_cohorts(RadCtx* c, int which, int64_t rows, rad_buf srt, rad_buf eof,
                        const RadOperand& in_q, const RadOperand& in_s, const RadOperand& out,
-                       const RadOperand* sp) const;
+                       const RadOperand* sp, int64_t srows = 0) const;
     /* Local (aux device): the routed GEMMs and the unfolded gather on lane 2, the shared arm on
      * lane 0 beside them, and `op_aux_combine` folding the two on lane 0. */
     void pass_aux(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar, bool gate_done,
@@ -1872,7 +1878,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 h = decl_view(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
                                       gid(e)),
                               nullptr, co.s[0].ef.cplanes, co.s[0].ef.cdt, {gu * wq[q], g.n_embd},
-                              RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)(s + gbase), 0),
+                              c.fixed_experts ? RAD_ACCESS_PER_TOKEN : RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)(s + gbase), 0),
                               parts, n_parts);
                 if (!h) return RAD_E_INVAL;
                 RAD_ARCH_TRY(span(h, q, 1, s));
@@ -1893,7 +1899,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                               ef.splanes, ef.sdt,
                               {rowscale ? gu * wq[q] : scale_groups(gu * wq[q]),
                                rowscale ? g.n_embd / ef.sgk : scale_groups(g.n_embd)},
-                              RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)(s + gbase), 0),
+                              c.fixed_experts ? RAD_ACCESS_PER_TOKEN : RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)(s + gbase), 0),
                               parts, n_parts);
                 if (!h) return RAD_E_INVAL;
                 RAD_ARCH_TRY(span(h, q, sdiv, s));
@@ -1909,7 +1915,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 h = decl_view(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
                                       gid(e)),
                               nullptr, ef.cplanes, ef.cdt, {g.n_embd, wq[q]},
-                              RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)(s + gbase), 1));
+                              c.fixed_experts ? RAD_ACCESS_PER_TOKEN : RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)(s + gbase), 1));
                 if (!h) return RAD_E_INVAL;
                 RAD_ARCH_TRY(span(h, q, 1, s));
             }
@@ -1927,7 +1933,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                    gid(e)),
                               ef.splanes, ef.sdt,
                               {rowscale ? g.n_embd : scale_groups(g.n_embd), wq[q] / ef.sgk},
-                              RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)(s + gbase), 1));
+                              c.fixed_experts ? RAD_ACCESS_PER_TOKEN : RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)(s + gbase), 1));
                 if (!h) return RAD_E_INVAL;
                 RAD_ARCH_TRY(span(h, q, ef.sgk, s));
             }
@@ -2754,7 +2760,7 @@ inline int MoeQ::declare_split_combine(RadBuilder* b) {
  * so a cohort ending near the table's end reads no handle past it. */
 inline void MoeQ::issue_cohorts(RadCtx* c_, int which, int64_t rows, rad_buf srt, rad_buf eof,
                                 const RadOperand& in_q, const RadOperand& in_s,
-                                const RadOperand& out, const RadOperand* sp) const {
+                                const RadOperand& out, const RadOperand* sp, int64_t srows) const {
     const std::vector<rad_weight>& wt = which ? w_dn : w_gu;
     const std::vector<rad_weight>& ws = which ? w_dns : w_gus;
     const int64_t k = c.top_k;
@@ -2768,7 +2774,7 @@ inline void MoeQ::issue_cohorts(RadCtx* c_, int which, int64_t rows, rad_buf srt
         size_t n = 0;
         o[n++] = in_q, o[n++] = in_s;
         for (int q = 0; q < (ncls == 4 ? 4 : 2); ++q) {
-            if (q == 1) o[n++] = brows(srt, rows * k), o[n++] = coff;
+            if (q == 1) o[n++] = brows(srt, srows > 0 ? srows : rows * k), o[n++] = coff;
             o[n++] = RAD_WTAB(wt[(size_t)(b + q)], nq[q]);
             o[n++] = RAD_WTAB(ws[(size_t)(b + q)], nq[q]);
         }
@@ -3124,6 +3130,34 @@ inline void MoeQ::pass_aux(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
         (void)rad_memcpy_async(dst, src, rows * g.n_embd * eb, rad_stream(c_));
     }
     rad_lane_join(c_, 0, 2);
+    /* A wide pass issues the aux card's chain over its live rows alone. The sorted rows this
+     * instance's experts take are the first eoff[n_expert]; the rest -- the other card's, most of
+     * the plane under a split -- were a tile each to skip, a workgroup a tile: 17 of gate_up's 28
+     * ms at 4096 tokens on gfx1151. The count is the rank's card's to write, so the host waits
+     * for it (rad_lane_host_mark / _wait), with this lane's own share of the pass issued first,
+     * which keeps the rank's card busy meanwhile. Not at decode heights, where a host wait a
+     * layer costs more than the rows; not for a recorded pass or beside protected experts. */
+    int64_t live = rows * k;
+    bool lane0_done = false;
+    static const long long peek_rows = [] {
+        const char* e = std::getenv("RADIANCE_AUX_LIVE_ROWS");
+        return e ? std::atoll(e) : 256LL;
+    }();
+    if (stage == 0 && peek_rows > 0 && rows >= peek_rows && !act_bf16() && !op_pgu &&
+        rad_lane_host_mark(c_) == RAD_OK) {
+        if (rpart) rpart->pass(c_, T, r0, rows, false);
+        else if (shared) {
+            shared_up(c_, T, r0, rows, gate_done);
+            gq_sh.step(c_, w.sgu, T, r0, rows);
+            sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+        }
+        lane0_done = true;
+        const int32_t* eo = (const int32_t*)rad_buf_ptr(c_, eof);
+        if (rad_lane_host_wait(c_) == RAD_OK && eo) {
+            const int64_t n = eo[c.n_expert];
+            if (n >= 0 && n <= rows * k) live = std::max<int64_t>(k, (n + k - 1) / k * k);
+        }
+    }
     rad_lane(c_, 2);
     /* As pass(): the whole-expert arm as one table a projection, else one grouped GEMM a
      * projection a cohort (issue_cohorts), over this pass's routing planes. No `split`: step()
@@ -3134,18 +3168,19 @@ inline void MoeQ::pass_aux(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
                     brows(eof, c.n_expert + 1), brows(w.egu, rows * k));
     else
         issue_cohorts(c_, 0, rows, srt, eof, brow_slice(gin_q, r0, rows, g.n_embd),
-                      brow_slice(gin_s, r0, rows, g.n_embd / gin_g), brows(w.egu, rows * k),
-                      nullptr);
-    gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
+                      brow_slice(gin_s, r0, rows, g.n_embd / gin_g), brows(w.egu, live),
+                      nullptr, live);
+    gq_exp.step(c_, w.egu, live, 0, live);
     if (act_bf16())
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], c.n_expert),
                     brows(srt, rows * k), brows(eof, c.n_expert + 1),
                     brows(w.edn, rows * k));
     else
         /* The gated quantiser's output pair, which is not `w.eff`'s int8 one under a codebook
-         * down (declare()'s down_codebook_fp8). */
-        issue_cohorts(c_, 1, rows, srt, eof, brows(gq_exp.a.cq(), rows * k),
-                      brows(gq_exp.a.cs(), rows * k), brows(w.edn, rows * k), nullptr);
+         * down (declare()'s down_codebook_fp8). The gather reads `w.edn` at the rows `srt`
+         * names, all of them live. */
+        issue_cohorts(c_, 1, rows, srt, eof, brows(gq_exp.a.cq(), live),
+                      brows(gq_exp.a.cs(), live), brows(w.edn, live), nullptr, live);
     if (op_pgu) {
         /* Behind the down GEMM, which zeroes these rows; the input is the host copy above. */
         const int64_t np = (int64_t)prot.size();
@@ -3175,7 +3210,8 @@ inline void MoeQ::pass_aux(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
     rad_lane(c_, 0);
 
     /* Split: the partner's experts, shared arm and folded gather, beside the aux card's. */
-    if (rpart) rpart->pass(c_, T, r0, rows, false);
+    if (lane0_done) {
+    } else if (rpart) rpart->pass(c_, T, r0, rows, false);
     else if (shared) {
         shared_up(c_, T, r0, rows, gate_done);
         gq_sh.step(c_, w.sgu, T, r0, rows);

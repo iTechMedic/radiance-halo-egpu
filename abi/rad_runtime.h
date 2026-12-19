@@ -1129,6 +1129,45 @@ int rad_cpu_tail_on(RadCtx* c);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
 int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
 
+/* Local (aux device): the host reads what the current lane's card has written so far.
+ * rad_lane_host_mark records a point on the current lane; rad_lane_host_wait blocks the host until
+ * the card has run everything issued on that lane before the mark (ops issued after it stay
+ * queued and keep the card busy), and what it wrote to host memory has landed. One mark at a
+ * time; RAD_E_STATE inside a recorded pass, where a host wait cannot be replayed. This stops the
+ * host's run-ahead, so it is for wide passes only (MoeQ::pass_aux reads the aux card's live row
+ * count this way, and issues its chain over those rows alone). */
+int rad_lane_host_mark(RadCtx* c);
+int rad_lane_host_wait(RadCtx* c);
+
+/* Local (aux split, adaptive placement; docs/AUX-DEVICE.md, RADIANCE_AUX_ADAPT). The core keeps
+ * a decayed count of the rows each expert slot of a split layer was routed, from the layer's
+ * routing counts, and proposes exchanges of a slot of the aux card (hot) with a slot of the rank's
+ * card (cold). The plugin makes an exchange real: the slots' expert weights and their router rows
+ * trade places, so the split stays "slots below `nb` on the aux card" and results are the ones the
+ * same placement gives from load.
+ *
+ * At the top of a trunk pass: rad_aux_adapt_due says whether a round may run (enabled, new
+ * counts, the interval elapsed). Then rad_aux_adapt_plan per split layer (slots [0, nb) on the aux
+ * card, [nb, ne) on the rank's; `layer` as rad_route_report names it) returns up to `max` pairs,
+ * which the plugin must all carry out: rad_aux_adapt_weights for each weight pair of the two
+ * slots (the aux slot's weight in pinned host memory, the rank slot's on the card, equal bytes),
+ * rad_aux_adapt_rows for each router weight (rows `i` and `j` of a weight whose leading extent is
+ * the expert axis, stored row-major). rad_aux_adapt_commit waits for the cards, moves the bytes
+ * and closes the round; nothing is moved before it. All three calls are no-ops, returning 0, when
+ * adaptive placement is off. */
+typedef struct RadAuxSwap { int32_t aux_slot, rank_slot; } RadAuxSwap;
+/* Before a layer's first plan: the weights of the rank's card an exchange may rewrite. Each must
+ * be a fixed resident of the card -- placed there at load and never moved (declared
+ * RAD_ACCESS_PER_TOKEN, not as a movement unit: a unit the mover relocates has copies an exchange
+ * would miss). Returns 1 when every one is; 0 when not, and the exchanges are then off for good,
+ * with the reason logged. */
+int rad_aux_adapt_claim(RadCtx* c, const rad_weight* rank_ws, int n);
+int rad_aux_adapt_due(RadCtx* c);
+int rad_aux_adapt_plan(RadCtx* c, int layer, int64_t nb, int64_t ne, RadAuxSwap* out, int max);
+int rad_aux_adapt_weights(RadCtx* c, rad_weight aux_w, rad_weight rank_w);
+int rad_aux_adapt_rows(RadCtx* c, rad_weight w, int64_t i, int64_t j);
+int rad_aux_adapt_commit(RadCtx* c);
+
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */
 void* rad_weight_ptr(RadCtx* c, rad_weight w);

@@ -1411,6 +1411,46 @@ void Engine::xstats_drain(Rank& r, XsTally* xs, int before_step) {
 
 void Engine::tiering_dispatch(Rank& r, int step) {
     XsTally* const xs = xstats_ ? xstats_->tally(r.index) : nullptr;
+    /* Local (adaptive aux split): an exchange rewrites a routed expert of the rank's card where
+     * it is, which is the expert only while it has one copy at one address. A unit the mover
+     * relocates has more (a lent slot's kept host copy, a promotion's source), so the context is
+     * told which weights are fixed residents -- on the card, in no movable unit -- and exchanges
+     * only those (rad_aux_adapt_claim). */
+    if (!r.aux_adapt_checked && r.ctx.aux_adapt_on()) {
+        r.aux_adapt_checked = true;
+        std::vector<uint8_t> fixed(r.plan.unit_of_weight.size(), 0);
+        for (size_t w = 1; w < fixed.size(); ++w) {
+            const int32_t u = r.plan.unit_of_weight[w];
+            if (u < 0 || (size_t)u >= r.plan.units.size()) continue;
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            fixed[w] = !mu.movable && mu.tier == Tier::VRAM && mu.site == Site::Device;
+        }
+        r.ctx.aux_adapt_fixed(std::move(fixed));
+    }
+    /* Local (adaptive aux split, rad_aux_adapt_*): the same drain feeds the context's slot heat,
+     * and the tally where there is one. The heat engine is off beside an aux device. */
+    if (!r.heat.enabled() && r.ctx.aux_adapt_on()) {
+        find_histograms(r, step);
+        std::unique_lock<std::mutex> xl;
+        if (xs) xl = std::unique_lock<std::mutex>(xs->mutex());
+        const int64_t n_ex = r.ctx.route_n_expert();
+        for (const Rank::HeatRow& hr : r.heat_rows) {
+            const int reps = r.ctx.last_histogram_reports(hr.layer, hr.bank);
+            r.ctx.aux_adapt_observe(hr.layer, hr.h, n_ex, reps > 1 ? (float)reps : 1.0f);
+            if (xs) xstats_credit(xs, r.ctx, hr.layer, hr.bank, hr.h);
+            r.heat_seen[(size_t)hr.layer] = r.ctx.last_histogram_step(hr.layer, hr.bank);
+            r.ctx.mark_credited(hr.layer, hr.bank);
+            ++r.heat_credited;
+        }
+        std::vector<Ctx::AuxSwapRec> traded;
+        r.ctx.aux_adapt_take_swaps(&traded);
+        if (xs) {
+            for (const Ctx::AuxSwapRec& t : traded)
+                xstats_->swap_ids(r.index, t.layer, t.aux_slot, t.rank_slot);
+            xs->note_dropped(r.ctx.route_dropped());
+        }
+        return;
+    }
     if (!r.heat.enabled()) {
         if (xs) xstats_drain(r, xs, step);
         return;
@@ -1422,8 +1462,17 @@ void Engine::tiering_dispatch(Rank& r, int step) {
     std::vector<Rank::HeatRow>& rows = r.heat_rows;
     const int32_t n_ex = (int32_t)r.ctx.route_n_expert();
     constexpr size_t kAhead = 2;
+    const bool aux_adapt = r.ctx.aux_adapt_on();
     std::unique_lock<std::mutex> xl;
     if (xs) xl = std::unique_lock<std::mutex>(xs->mutex());
+    if (aux_adapt) {
+        /* The slots that traded experts since the last dispatch trade their ids in the tally. */
+        std::vector<Ctx::AuxSwapRec> traded;
+        r.ctx.aux_adapt_take_swaps(&traded);
+        if (xs)
+            for (const Ctx::AuxSwapRec& t : traded)
+                xstats_->swap_ids(r.index, t.layer, t.aux_slot, t.rank_slot);
+    }
     for (size_t i = 0; i < rows.size() && i < kAhead; ++i) r.heat.prefetch(rows[i].h, n_ex);
     for (size_t i = 0; i < rows.size(); ++i) {
         if (i + kAhead < rows.size()) r.heat.prefetch(rows[i + kAhead].h, n_ex);
@@ -1432,6 +1481,8 @@ void Engine::tiering_dispatch(Rank& r, int step) {
          * weight it by the report count, or the layer's experts are underpriced and drained. */
         const int reps = r.ctx.last_histogram_reports(hr.layer, hr.bank);
         r.heat.observe(hr.layer, hr.h, n_ex, reps > 1 ? (float)reps : 1.0f);
+        /* Local (adaptive aux split): the same row into the context's slot heat. */
+        if (aux_adapt) r.ctx.aux_adapt_observe(hr.layer, hr.h, n_ex, reps > 1 ? (float)reps : 1.0f);
         /* The row is in cache now. */
         if (xs) xstats_credit(xs, r.ctx, hr.layer, hr.bank, hr.h);
         r.heat_seen[(size_t)hr.layer] = r.ctx.last_histogram_step(hr.layer, hr.bank);

@@ -2772,8 +2772,12 @@ int Engine::plan() {
                 units.insert({ gq.layer, gq.expert });
                 bytes += align_up(weight_bytes(w), RAD_ALIGN_UNIT);
             }
-            if (!units.empty() && L > 0) n_exp = (int64_t)units.size() / L;
-            const int64_t per = units.empty() ? 0 : bytes / (int64_t)units.size() * L;
+            /* The layers that route, which need not be every layer (mistrallarge5: 28 of 72). */
+            std::set<int32_t> routed;
+            for (const auto& u : units) routed.insert(u.first);
+            const int64_t Lr = (int64_t)routed.size();
+            if (!units.empty() && Lr > 0) n_exp = (int64_t)units.size() / Lr;
+            const int64_t per = units.empty() ? 0 : bytes / (int64_t)units.size() * Lr;
             const int64_t margin = (int64_t)512 << 20;
             const int64_t room = std::max<int64_t>(vb.elastic - vb.kv - margin, 0);
             int64_t s = per > 0 ? room / per : 0;
@@ -2786,7 +2790,7 @@ int Engine::plan() {
                    fmt("auto: %s of VRAM beside the cache (%s) holds %lld of %lld routed experts a "
                        "layer at %s each across %lld layers", humanb(room).c_str(),
                        humanb(vb.kv).c_str(), (long long)s, (long long)n_exp,
-                       humanb(per / std::max<int64_t>(L, 1)).c_str(), (long long)L));
+                       humanb(per / std::max<int64_t>(Lr, 1)).c_str(), (long long)Lr));
             RAD_INFO("aux split: auto picks %lld routed experts a layer for the rank's card "
                      "(%s free beside the cache); declaring again with it", (long long)s,
                      humanb(room).c_str());

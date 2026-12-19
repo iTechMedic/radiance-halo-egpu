@@ -1758,6 +1758,23 @@ int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd) {
     return c ? static_cast<rad::Ctx*>(c)->ct_merge(edn, n_embd) : RAD_E_INVAL;
 }
 
+int rad_lane_host_mark(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->lane_host_mark() : RAD_E_INVAL; }
+int rad_lane_host_wait(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->lane_host_wait() : RAD_E_INVAL; }
+int rad_aux_adapt_claim(RadCtx* c, const rad_weight* ws, int n) {
+    return c ? static_cast<rad::Ctx*>(c)->aux_adapt_claim(ws, n) : 0;
+}
+int rad_aux_adapt_due(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->aux_adapt_due() : 0; }
+int rad_aux_adapt_plan(RadCtx* c, int layer, int64_t nb, int64_t ne, RadAuxSwap* out, int max) {
+    return c ? static_cast<rad::Ctx*>(c)->aux_adapt_plan(layer, nb, ne, out, max) : 0;
+}
+int rad_aux_adapt_weights(RadCtx* c, rad_weight aux_w, rad_weight rank_w) {
+    return c ? static_cast<rad::Ctx*>(c)->aux_adapt_weights(aux_w, rank_w) : RAD_E_INVAL;
+}
+int rad_aux_adapt_rows(RadCtx* c, rad_weight w, int64_t i, int64_t j) {
+    return c ? static_cast<rad::Ctx*>(c)->aux_adapt_rows(w, i, j) : RAD_E_INVAL;
+}
+int rad_aux_adapt_commit(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->aux_adapt_commit() : 0; }
+
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {
     return c ? static_cast<rad::Ctx*>(c)->weight_ptr(w) : nullptr;
 }

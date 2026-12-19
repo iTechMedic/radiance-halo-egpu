@@ -11,6 +11,8 @@
 #include "../device/aql.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -103,6 +105,9 @@ void Ctx::shutdown() {
     route_.clear();
 
     if (route_pool_) { rad_dev_free(route_pool_, RAD_MEM_HOST_PINNED); route_pool_ = nullptr; }
+    if (host_mark_ev_) { rad_event_destroy(host_mark_ev_); host_mark_ev_ = nullptr; }
+    if (aux_adapt_.tmp) { rad_dev_free(aux_adapt_.tmp, RAD_MEM_HOST_PINNED); aux_adapt_.tmp = nullptr; }
+    aux_adapt_.on = false;
     if (route_dev_ && !route_dev_arena_) rad_dev_free(route_dev_, RAD_MEM_DEVICE);
     route_dev_ = nullptr;
 
@@ -1083,6 +1088,22 @@ int Ctx::lane_wait_mark(int slot) {
     return rad_event_wait(cur_stream(), mark_ev_[slot]);
 }
 
+/* Local: rad_lane_host_mark / rad_lane_host_wait. The event is a host-wait one, whose record
+ * releases at system scope: the card's writes to host memory have landed when the wait returns. */
+int Ctx::lane_host_mark() {
+    if (rec_) return RAD_E_STATE;
+    if (!host_mark_ev_) RAD_TRY(rad_event_create(&host_mark_ev_));
+    RAD_TRY(rad_event_record(host_mark_ev_, cur_stream()));
+    host_mark_set_ = true;
+    return RAD_OK;
+}
+
+int Ctx::lane_host_wait() {
+    if (!host_mark_ev_ || !host_mark_set_) return RAD_E_STATE;
+    host_mark_set_ = false;
+    return rad_event_sync(host_mark_ev_);
+}
+
 int Ctx::set_lane(int lane) {
     if (lane == 2) {
         RAD_TRY(aux_init());
@@ -1123,6 +1144,372 @@ int Ctx::lane_join(int from, int to) {
         lane1_used_ = false;
     }
     return RAD_OK;
+}
+
+/* ================================================================== local: adaptive aux split
+ *
+ * rad_aux_adapt_* (rad_runtime.h). The policy is a decayed count a slot: a layer's histogram
+ * decays its plane by 2^-(selections / half_life) and adds its counts, so a slot's heat is the
+ * rows it was routed lately. A round pairs each split layer's hottest aux slots with its coldest
+ * rank slots while the aux slot's heat exceeds `ratio` times the rank slot's plus `min_gain` --
+ * an exchange is two link transfers of the expert, which a few dozen routed rows repay.
+ *
+ * Exchanges stop the cards, so they are budgeted: a share of the time that passes (6%), saved up
+ * to a burst (1000 ms) that lets a new workload's hot experts cross at once; a round takes what
+ * the budget holds, spread over the split layers. A workload that alternates then pays the share
+ * and no more.
+ *
+ * RADIANCE_AUX_ADAPT=1 turns it on (beside an aux device only); RADIANCE_AUX_ADAPT_HALF (rows of
+ * top-k selections, default 40960), _DECODE (8, the weight of a decode-sized pass), _RATIO (1.5),
+ * _MIN (64), _MS (400, the least time between rounds), _SHARE (0.06) and _BURST (1000 ms) tune it.
+ * The share grows by a tenth of itself for each point the rank card's recent share of routed rows
+ * is under _WANT (0.85), up to _URGENT (3) times: a placement far off costs more than mending it. */
+static int64_t aux_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void Ctx::aux_adapt_init() {
+    AuxAdapt& a = aux_adapt_;
+    if (a.inited) return;
+    a.inited = true;
+    const char* e = std::getenv("RADIANCE_AUX_ADAPT");
+    if (!has_aux() || !e || !*e || *e == '0' || route_.empty() || route_n_expert_ <= 0) return;
+    auto num = [](const char* name, double dflt) {
+        const char* v = std::getenv(name);
+        return v && *v ? std::atof(v) : dflt;
+    };
+    a.half_life   = (float)std::max(64.0, num("RADIANCE_AUX_ADAPT_HALF", 40960));
+    a.decode_gain = (float)std::max(1.0, num("RADIANCE_AUX_ADAPT_DECODE", 8));
+    a.ratio       = (float)std::max(1.0, num("RADIANCE_AUX_ADAPT_RATIO", 1.5));
+    a.min_gain    = (float)std::max(0.0, num("RADIANCE_AUX_ADAPT_MIN", 64));
+    a.interval_ms = (int)std::max(0.0, num("RADIANCE_AUX_ADAPT_MS", 400));
+    a.share       = (float)std::min(1.0, std::max(0.001, num("RADIANCE_AUX_ADAPT_SHARE", 0.06)));
+    a.burst_ms    = (float)std::max(10.0, num("RADIANCE_AUX_ADAPT_BURST", 1000));
+    a.want        = (float)std::min(1.0, std::max(0.0, num("RADIANCE_AUX_ADAPT_WANT", 0.85)));
+    a.urgent      = (float)std::max(1.0, num("RADIANCE_AUX_ADAPT_URGENT", 3));
+    a.budget_ms   = a.burst_ms;
+    a.max_swaps   = (uint64_t)std::max(0.0, num("RADIANCE_AUX_ADAPT_MAX", 0));
+    a.ne = route_n_expert_;
+    a.heat.assign(route_.size() * (size_t)a.ne, 0.f);
+    a.nb.assign(route_.size(), 0);
+    a.lay_all.assign(route_.size(), 0.0);
+    a.lay_rank.assign(route_.size(), 0.0);
+    a.tmp_bytes = (int64_t)192 << 20;
+    a.tmp = rad_dev_alloc(a.tmp_bytes, RAD_MEM_HOST_PINNED);
+    if (!a.tmp) {
+        RAD_WARN("aux adapt: no %s of pinned staging (%s); adaptive placement is off",
+                 humanb(a.tmp_bytes).c_str(), rad_dev_last_error());
+        return;
+    }
+    a.t_last_ms = a.t_log_ms = aux_now_ms();
+    a.on = true;
+    RAD_INFO("aux adapt: on -- half-life %.0f selections, ratio %.2f, min gain %.0f, a round at "
+             "most every %d ms, %.0f%% of the time for exchanges (a burst of %.0f ms)",
+             a.half_life, a.ratio, a.min_gain, a.interval_ms, 100.0 * a.share, a.burst_ms);
+}
+
+void Ctx::aux_adapt_stop(const std::string& why) {
+    AuxAdapt& a = aux_adapt_;
+    if (!a.on) return;
+    a.on = false;
+    RAD_WARN("aux adapt: off -- %s (%llu exchanges were made)", why.c_str(),
+             (unsigned long long)a.swaps);
+}
+
+int Ctx::aux_adapt_claim(const rad_weight* ws, int n) {
+    AuxAdapt& a = aux_adapt_;
+    if (!a.inited) aux_adapt_init();
+    if (!a.on || !ws || n <= 0) return 0;
+    const Program& P = *program_;
+    if (a.claimed.size() != P.weights.size()) a.claimed.assign(P.weights.size(), 0);
+    for (int i = 0; i < n; ++i) {
+        const rad_weight w = ws[i];
+        if (w == RAD_NULL_HANDLE) continue;
+        const bool ok = (size_t)w < P.weights.size() && (size_t)w < a.fixed.size() && a.fixed[w] &&
+                        (!residency_ || !residency_->lookup(w) ||
+                         residency_->lookup(w)->ptr == w_tmpl_[w].data);
+        if (!ok) {
+            aux_adapt_stop(fmt("'%s' is not a fixed resident of the rank's card (a movement unit, "
+                               "or placed off the card: a lower aux-split holds them all)",
+                               (size_t)w < P.weights.size() ? P.weights[w].name.c_str() : "?"));
+            return 0;
+        }
+        a.claimed[w] = 1;
+    }
+    return 1;
+}
+
+void Ctx::aux_adapt_observe(int layer, const int32_t* h, int64_t n, float weight) {
+    AuxAdapt& a = aux_adapt_;
+    if (!a.inited) aux_adapt_init();
+    if (!a.on || !h || layer < 0 || (size_t)layer >= a.nb.size()) return;
+    n = std::min(n, a.ne);
+    float* heat = a.heat.data() + (size_t)layer * (size_t)a.ne;
+    int64_t tot = 0, rank = 0;
+    const int64_t nb = a.nb[(size_t)layer];
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t v = h[i];
+        if (v <= 0) continue;
+        tot += v;
+        if (i >= nb) rank += v;
+    }
+    if (tot <= 0) return;
+    /* A decode-sized pass counts `decode_gain` times: a row there costs the aux card about that
+     * many times a prefill row (a whole expert read for one row, against a sixteenth of a tile),
+     * and a reply's few rows would otherwise never outweigh the prompt that preceded it. */
+    if (tot <= 1024) weight *= a.decode_gain;
+    const float d = std::exp2(-(float)tot * weight / a.half_life);
+    for (int64_t i = 0; i < n; ++i) heat[i] = heat[i] * d + (h[i] > 0 ? (float)h[i] * weight : 0.f);
+    if (nb > 0) {
+        a.sel_all += (double)tot;
+        a.sel_rank += (double)rank;
+        a.lay_all[(size_t)layer] += (double)tot;
+        a.lay_rank[(size_t)layer] += (double)rank;
+        /* Recent share: in rows of cost, so a decode pass weighs as it does in the heat. */
+        const double wt = (double)tot * (double)weight;
+        const double keep = std::exp2(-wt / (40000.0 * (double)std::max(1, a.split_layers)));
+        a.recent_all = a.recent_all * keep + wt;
+        a.recent_rank = a.recent_rank * keep + (double)rank * (double)weight;
+    }
+    ++a.obs;
+}
+
+int Ctx::aux_adapt_due() {
+    AuxAdapt& a = aux_adapt_;
+    if (!a.inited) aux_adapt_init();
+    if (!a.on || a.obs == 0) return 0;
+    const int64_t now = aux_now_ms();
+    if (now - a.t_log_ms >= 10000 && a.sel_all > 0) {
+        RAD_INFO("aux adapt: %.1f%% of routed rows on the rank's card; %llu exchanges in %llu "
+                 "rounds so far, %.0f ms moving them",
+                 100.0 * a.sel_rank / a.sel_all, (unsigned long long)a.swaps,
+                 (unsigned long long)a.rounds, a.ms_moved);
+        /* The share a split layer, in layer order: where the rank's card is short of slots. */
+        std::string per;
+        for (size_t l = 0; l < a.nb.size(); ++l) {
+            if (a.nb[l] <= 0 || a.lay_all[l] <= 0) continue;
+            per += fmt(" %.0f", 100.0 * a.lay_rank[l] / a.lay_all[l]);
+            a.lay_all[l] = a.lay_rank[l] = 0;
+        }
+        static const bool verbose = std::getenv("RADIANCE_AUX_ADAPT_VERBOSE") != nullptr;
+        if (verbose) {
+            /* How many of a layer's slots hold 90% of its heat: what a split a layer
+             * (RADIANCE_AUX_SPLIT_LAYERS) should follow. */
+            std::string need;
+            std::vector<float> hs((size_t)a.ne);
+            for (size_t l = 0; l < a.nb.size(); ++l) {
+                if (a.nb[l] <= 0) continue;
+                const float* heat = a.heat.data() + l * (size_t)a.ne;
+                std::copy(heat, heat + a.ne, hs.begin());
+                std::sort(hs.begin(), hs.end(), std::greater<float>());
+                double tot = 0, acc = 0;
+                for (float v : hs) tot += v;
+                int64_t k = 0;
+                while (k < a.ne && acc < 0.9 * tot) acc += hs[(size_t)k++];
+                need += fmt(" %lld", (long long)k);
+            }
+            RAD_INFO("aux adapt: slots holding 90%% of a split layer's heat:%s", need.c_str());
+        }
+        if (verbose) RAD_INFO("aux adapt: the rank card's share a split layer, %%:%s", per.c_str());
+        else RAD_DEBUG("aux adapt: the rank card's share a split layer, %%:%s", per.c_str());
+        a.sel_all = a.sel_rank = 0;
+        a.t_log_ms = now;
+    }
+    /* RADIANCE_AUX_ADAPT_MAX: no round once that many exchanges were made (a frozen placement,
+     * for comparing outputs). */
+    if (a.max_swaps && a.swaps >= a.max_swaps) return 0;
+    if (now - a.t_last_ms < a.interval_ms) return 0;
+    /* The budget saved since the last round, and what it buys this one. */
+    float share = a.share;
+    if (a.recent_all > 0) {
+        const float have = (float)(a.recent_rank / a.recent_all);
+        share *= std::min(a.urgent, std::max(1.f, 1.f + (a.want - have) * 10.f));
+    }
+    a.budget_ms = std::min(a.burst_ms, a.budget_ms + share * (float)(now - a.t_last_ms));
+    a.round_left = (int)(a.budget_ms / std::max(0.2f, a.cost_ms));
+    a.round_layers = 0;
+    if (a.round_left < 1) { a.t_last_ms = now; return 0; }
+    return 1;
+}
+
+int Ctx::aux_adapt_plan(int layer, int64_t nb, int64_t ne, RadAuxSwap* out, int max) {
+    AuxAdapt& a = aux_adapt_;
+    if (!a.on || !out || max <= 0 || layer < 0 || (size_t)layer >= a.nb.size() || nb <= 0 ||
+        ne <= nb || ne > a.ne)
+        return 0;
+    if (!a.nb[(size_t)layer]) ++a.split_layers;
+    a.nb[(size_t)layer] = (int32_t)nb;
+    /* This layer's share of what the round may still take: the rest, over the layers to come. */
+    const int layers_left = std::max(1, a.split_layers - a.round_layers);
+    ++a.round_layers;
+    max = std::min(max, (a.round_left + layers_left - 1) / layers_left);
+    if (max <= 0) return 0;
+    float* heat = a.heat.data() + (size_t)layer * (size_t)a.ne;
+    /* The `max` hottest aux slots and the `max` coldest rank slots, by partial selection. */
+    std::vector<int32_t> hot((size_t)nb), cold((size_t)(ne - nb));
+    for (int64_t i = 0; i < nb; ++i) hot[(size_t)i] = (int32_t)i;
+    for (int64_t i = nb; i < ne; ++i) cold[(size_t)(i - nb)] = (int32_t)i;
+    const size_t kh = std::min<size_t>((size_t)max, hot.size()), kc = std::min<size_t>((size_t)max, cold.size());
+    std::partial_sort(hot.begin(), hot.begin() + (std::ptrdiff_t)kh, hot.end(),
+                      [&](int32_t x, int32_t y) { return heat[x] > heat[y] || (heat[x] == heat[y] && x < y); });
+    std::partial_sort(cold.begin(), cold.begin() + (std::ptrdiff_t)kc, cold.end(),
+                      [&](int32_t x, int32_t y) { return heat[x] < heat[y] || (heat[x] == heat[y] && x < y); });
+    int n = 0;
+    for (size_t k = 0; k < kh && k < kc; ++k) {
+        const int32_t x = hot[k], y = cold[k];
+        if (!(heat[x] > heat[y] * a.ratio + a.min_gain)) break;
+        out[n].aux_slot = x;
+        out[n].rank_slot = y;
+        ++n;
+        std::swap(heat[x], heat[y]);
+        a.log.push_back({ layer, x, y });
+    }
+    a.planned += n;
+    a.round_left -= n;
+    return n;
+}
+
+int Ctx::aux_adapt_weights(rad_weight aux_w, rad_weight rank_w) {
+    AuxAdapt& a = aux_adapt_;
+    if (!a.on) return RAD_E_STATE;
+    const Program& P = *program_;
+    if (aux_w == RAD_NULL_HANDLE || rank_w == RAD_NULL_HANDLE || (size_t)aux_w >= P.weights.size() ||
+        (size_t)rank_w >= P.weights.size())
+        return RAD_E_INVAL;
+    if ((size_t)rank_w >= a.claimed.size() || !a.claimed[rank_w]) {
+        RAD_ERR("aux adapt: '%s' was not claimed (rad_aux_adapt_claim)", P.weights[rank_w].name.c_str());
+        return RAD_E_STATE;
+    }
+    const WeightInfo& wa = P.weights[aux_w];
+    const WeightInfo& wr = P.weights[rank_w];
+    void* pa = resolve_weight(aux_w);
+    void* pr = resolve_weight(rank_w);
+    if (!pa || !pr || pa == pr || !wa.identity || !wr.identity || wa.stored_bytes <= 0 ||
+        wa.stored_bytes != wr.stored_bytes || wa.stored_bytes > a.tmp_bytes) {
+        RAD_ERR("aux adapt: '%s' and '%s' cannot trade places (%lld and %lld stored bytes, %s)",
+                wa.name.c_str(), wr.name.c_str(), (long long)wa.stored_bytes,
+                (long long)wr.stored_bytes,
+                wa.identity && wr.identity ? "unplaced or one address" : "a kernel layout");
+        return RAD_E_INVAL;
+    }
+    /* A piece's copies are not ordered among themselves: a weight is named once a round. */
+    if (!a.named.insert(pa).second || !a.named.insert(pr).second) {
+        RAD_ERR("aux adapt: '%s' or '%s' is named twice in one round", wa.name.c_str(), wr.name.c_str());
+        return RAD_E_INVAL;
+    }
+    a.xw.push_back({ pa, pr, wa.stored_bytes });
+    return RAD_OK;
+}
+
+int Ctx::aux_adapt_rows(rad_weight w, int64_t i, int64_t j) {
+    AuxAdapt& a = aux_adapt_;
+    if (!a.on) return RAD_E_STATE;
+    const Program& P = *program_;
+    if (w == RAD_NULL_HANDLE || (size_t)w >= P.weights.size()) return RAD_E_INVAL;
+    const WeightInfo& wi = P.weights[w];
+    const int64_t rows = wi.decl.rank ? wi.decl.shape[0] : 0;
+    char* p = (char*)resolve_weight(w);
+    const bool plain = wi.identity || wi.widen || wi.narrow;
+    if (!p || !plain || rows <= 0 || wi.stored_bytes <= 0 || wi.stored_bytes % rows || i < 0 ||
+        j < 0 || i >= rows || j >= rows || i == j) {
+        RAD_ERR("aux adapt: rows %lld and %lld of '%s' cannot trade places (%lld rows, %lld stored "
+                "bytes%s)", (long long)i, (long long)j, wi.name.c_str(), (long long)rows,
+                (long long)wi.stored_bytes, plain ? "" : ", a kernel layout");
+        return RAD_E_INVAL;
+    }
+    const int64_t rb = wi.stored_bytes / rows;
+    if (!a.named.insert(p + i * rb).second || !a.named.insert(p + j * rb).second) {
+        RAD_ERR("aux adapt: a row of '%s' is named twice in one round", wi.name.c_str());
+        return RAD_E_INVAL;
+    }
+    a.xr.push_back({ p + i * rb, p + j * rb, rb });
+    return RAD_OK;
+}
+
+/* The queued exchanges, in pieces the staging holds. Every stream is idle on entry and on return.
+ * Three phases a piece, a wait after each, so no copy reads what another of the piece writes:
+ * the card's bytes into the staging; the aux units' bytes onto the card and the rows back
+ * crosswise; the staged expert bytes into the aux units, by the host. */
+int Ctx::aux_adapt_flush() {
+    AuxAdapt& a = aux_adapt_;
+    size_t iw = 0, ir = 0;
+    while (iw < a.xw.size() || ir < a.xr.size()) {
+        const size_t w0 = iw, r0 = ir;
+        int64_t used = 0;
+        while (iw < a.xw.size() && used + a.xw[iw].bytes <= a.tmp_bytes) used += a.xw[iw++].bytes;
+        while (iw == a.xw.size() && ir < a.xr.size() && used + 2 * a.xr[ir].bytes <= a.tmp_bytes)
+            used += 2 * a.xr[ir++].bytes;
+        if (iw == w0 && ir == r0) return RAD_E_NOMEM;
+        char* t = (char*)a.tmp;
+        for (size_t k = w0; k < iw; ++k) {
+            RAD_TRY(rad_memcpy_async(t, a.xw[k].dev, a.xw[k].bytes, stream_));
+            t += a.xw[k].bytes;
+        }
+        for (size_t k = r0; k < ir; ++k) {
+            RAD_TRY(rad_memcpy_async(t, a.xr[k].a, a.xr[k].bytes, stream_));
+            RAD_TRY(rad_memcpy_async(t + a.xr[k].bytes, a.xr[k].b, a.xr[k].bytes, stream_));
+            t += 2 * a.xr[k].bytes;
+        }
+        RAD_TRY(rad_stream_sync(stream_));
+        t = (char*)a.tmp;
+        for (size_t k = w0; k < iw; ++k) {
+            RAD_TRY(rad_memcpy_async(a.xw[k].dev, a.xw[k].host, a.xw[k].bytes, stream_));
+            t += a.xw[k].bytes;
+        }
+        for (size_t k = r0; k < ir; ++k) {
+            RAD_TRY(rad_memcpy_async(a.xr[k].a, t + a.xr[k].bytes, a.xr[k].bytes, stream_));
+            RAD_TRY(rad_memcpy_async(a.xr[k].b, t, a.xr[k].bytes, stream_));
+            t += 2 * a.xr[k].bytes;
+        }
+        RAD_TRY(rad_stream_sync(stream_));
+        t = (char*)a.tmp;
+        for (size_t k = w0; k < iw; ++k) {
+            std::memcpy(a.xw[k].host, t, (size_t)a.xw[k].bytes);
+            t += a.xw[k].bytes;
+        }
+    }
+    return RAD_OK;
+}
+
+int Ctx::aux_adapt_commit() {
+    AuxAdapt& a = aux_adapt_;
+    if (!a.on) return 0;
+    const int n = a.planned;
+    a.planned = 0;
+    a.obs = 0;
+    int rc = RAD_OK;
+    if (!a.xw.empty() || !a.xr.empty()) {
+        /* Quiesce: every pass issued so far has run on both cards before a byte moves. */
+        if (lane1_) rc = rad_stream_sync(lane1_);
+        if (rc >= 0 && aux_stream_) {
+            rc = rad_dev_set(program_->aux_device);
+            if (rc >= 0) rc = rad_stream_sync(aux_stream_);
+            const int back = rad_dev_set(device_);
+            if (rc >= 0) rc = back;
+        }
+        if (rc >= 0) rc = rad_stream_sync(stream_);
+        const int64_t t0 = aux_now_ms();   /* the wait above is the cards' own work, not the round's */
+        if (rc >= 0) rc = aux_adapt_flush();
+        /* The host wrote the aux units: the next dispatch of either card acquires at system scope. */
+        if (aux_stream_ && rad_dev_set(program_->aux_device) >= 0) rad_dev_host_wrote();
+        (void)rad_dev_set(device_);
+        rad_dev_host_wrote();
+        const float took = (float)(aux_now_ms() - t0);
+        a.ms_moved += (double)took;
+        a.budget_ms -= took;
+        if (n >= 8) a.cost_ms = 0.75f * a.cost_ms + 0.25f * took / (float)n;
+        ++a.rounds;
+        a.swaps += (uint64_t)n;
+        if (rc < 0)
+            RAD_ERR("aux adapt: a round of %d exchanges failed (%s): %s; the expert placement is "
+                    "no longer known to be consistent", n, rad_strerror(rc), rad_dev_last_error());
+    }
+    a.xw.clear();
+    a.xr.clear();
+    a.named.clear();
+    a.t_last_ms = aux_now_ms();
+    return rc < 0 ? rc : n;
 }
 
 /* ================================================================== recorded passes */

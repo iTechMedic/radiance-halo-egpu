@@ -51,6 +51,8 @@ struct Engine::Rank {
     /* One sweep's histograms, found before any is credited; kept so a sweep allocates nothing. */
     struct HeatRow { int layer; int bank; const int32_t* h; };
     std::vector<HeatRow> heat_rows;
+    /* Local (adaptive aux split): whether the plan was checked for it (tiering_dispatch). */
+    bool aux_adapt_checked = false;
     /* Credited histograms, and layer sweeps that found nothing new. A histogram is skipped
      * either because its copy has not landed (the host ran ahead and the sample was lost) or
      * because its bank holds an already-credited step (the layer did not route). Counting these
