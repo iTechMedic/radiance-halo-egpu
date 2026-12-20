@@ -21,6 +21,11 @@ rank's card. The rank's card runs the model. The aux device runs some of its wor
 >    inside it.
 > 5. `halo_selftest` (now `r4d_selftest` run against libhalo) and the start-up fault rate below.
 
+> **Status of the 2.11.0 port (2026-12-20): run on an R9700 + 8060S with Mistral 5 Nano
+> (`mistrallarge5`).** Branch `aux-egpu-2.11` is the NemoChonk aux split merged onto upstream
+> 2.11.0, which serves the model itself. See "Mistral 5 Nano on upstream 2.11.0" below. The
+> Flash-Next (`qwen4exp`) path was not re-run on this branch.
+
 The setup this was built for is a Strix Halo machine with an external GPU:
 
 | role | card | arch | kernels | memory |
@@ -40,6 +45,72 @@ Qwen3.8-27B runs on the R9700 alone. A dense feed-forward split onto the iGPU (`
 
 Everything else (attention, delta-net, shared experts, the head, MTP, KV cache) stays on the rank's
 card.
+
+## Mistral 5 Nano on upstream 2.11.0
+
+Upstream 2.11.0 carries the `mistrallarge5` plugin, an int8 trunk and head (the IQ8R recipes) and
+fused MoE ops. It is not a superset of the constantix fork this split was first written on:
+
+- The `draft-vocab` plugin option and the draft sidecar are gone. The draft head is a weight of the
+  container (`mtp.draft_head.weight`, 2-bit), which `draft-coupling: on` needs.
+- The MTP weights are named `mtp.blk.72.*`. A container written by the constantix build serves on
+  2.11 only with `num-speculative-tokens: 0`, and an int8 trunk needs int8 MTP linears. Convert
+  again from Mistral's release.
+- `relu2_clamped` and `quant_act_fp8` lost their `live` operand; the fused
+  `relu2_clamped_quant_fp8` has `active_rows` instead.
+- Outputs are not bit-identical to the constantix build, on the R9700 alone as well: the kernels
+  changed upstream.
+
+Convert with the head recipe, from the repository root, on the host backend (about 15 minutes,
+59 GB written; `tools/tekken_to_hf.py` makes the tokenizer, see `docs/ARCHITECTURES.md`):
+
+```sh
+rad-convert <NemoChonk-Nano-95B-A7B-Preview release> -o nemochonk-nano-iq8r-head.rad \
+    --recipe data/recipes/nemochonk-nano-iq8r-head.recipe \
+    --tokenizer <hf-tok>/tokenizer.json --chat-template deploy/chat-templates/mistrallarge5.jinja \
+    --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128 \
+    --cpu --kernels libref
+```
+
+The model entry, beside the keys of "Configure" (`RADIANCE_AUX_PERM`, `RADIANCE_AUX_ADAPT=1` and
+`RADIANCE_AUX_TILED=1` in the environment, no `RADIANCE_PLUGIN_OPTIONS`):
+
+```yaml
+    model: /models/nemochonk-nano-iq8r-head.rad
+    kv-cache-dtype: fp8
+    placement: expert_tiered
+    aux-device: 1
+    aux-kernels: libhalo
+    aux-split: 166                  # 164 of 512 experts a layer on the R9700, the MTP head's beside them
+    vision-tower-placement: ram
+    num-speculative-tokens: 4
+    draft-coupling: on
+    draft-depth: adaptive
+```
+
+How the split sits on upstream's code:
+
+- Without an aux device the layer is upstream's: the fused gate_up (`moe_gemm_q_relu2_fp8`), the
+  shared routing-count table, `moe_scatter_inv`.
+- The aux arm and its partner on the rank's card keep plain routed planes (no route table, no
+  `inv`), the `w_tiled` operand of `moe_gemm_q` and the tagged MTP wire. The aux arm's gate_up is
+  `moe_gemm_q`, then `relu2_clamped_quant_fp8`, then the down `moe_gemm_q`, over the live rows
+  the pass reads; it binds no `active_rows` and zero-fills as before (`no_zero_tail` is the rank
+  card's).
+- `libhalo` has `relu2_clamped_quant_fp8_g32` (`halo_quant_act_fp8.hip`): the clamp and the MXFP8
+  quantiser on one pass, eight columns a lane at 16-byte input pitches, a flat grid over
+  (row, group). Its codes and scales are libref's to the bit. The bf16 plane between the two ops
+  is no longer declared on the aux arm. Measured against the two separate ops: 16.6 against
+  16.8 ms a decode step, 5.17K against 5.15K t/s prefill, inside the run-to-run noise.
+
+Measured on the R9700 + 8060S, cold start with adaptive placement, 4 x 262144 tokens, KV fp8:
+
+| | constantix build, native container | constantix build, IQ8R trunk | 2.11.0, IQ8R trunk + int8 head |
+|---|---|---|---|
+| best decode step | 26.7 ms | 22.0 ms | 16.6 ms |
+| decode, 500 tokens | 55-69 t/s | 68-81 t/s | 93-107 t/s |
+| prefill, 35K of documentation and code, sixth prompt | 3.39K t/s | 4.12K t/s | 5.17K t/s |
+| a 33.8K-token context, three facts asked | 13.8 s | 11.8 s | 9.3 s |
 
 ## Build
 
@@ -332,6 +403,12 @@ is now an environment choice:
 R4D_PERF_IQR_SHAPE=flashtp1 build/bin/halo_selftest --perfmoeiqr 4096 20 320 5 0 8
 ```
 
+The fused clamp and quantiser of the aux arm, against libref (seven cases, to the bit):
+
+```sh
+build/bin/halo_selftest kernels/libhalo.so --case relu2_clamped_quant_fp8_g32
+```
+
 ## Keeping up with upstream
 
 `main` here is upstream plus the fork's commits, kept by merging (not rebasing) upstream's `main`:
@@ -345,3 +422,17 @@ Upstream changes to `libhalo/halo_moe_gemm_q.hip`, `arch/common/rad_block_moe_q.
 `arch/qwen4exp_fp8/`, `core/engine_bringup.cpp`, `core/engine_load.cpp` and `core/config.cpp` (the
 option table) are where conflicts usually show up. Before merging, run a trial merge:
 `git merge-tree --write-tree --name-only HEAD upstream/main`.
+
+Upstream's releases are single squashed commits, so a plain `git merge` of a release tag takes the
+previous release as the base and conflicts on every file the fork's base changed (51 files for
+2.11.0). Name the base the branch was actually written on:
+
+```sh
+T=$(git merge-tree --write-tree --merge-base=<the branch's upstream base> HEAD v2.11.0)
+git read-tree -m -u HEAD "$T"     # then resolve what merge-tree listed, and commit with both parents
+```
+
+The 2.11.0 merge conflicted in `abi/rad_op_schemas.h`, `arch/common/rad_block_moe_q.h`,
+`arch/mistrallarge5/`, `core/engine.cpp`, `docs/OPS.md` and `tests/mistrallarge5_moe_test.cpp`;
+upstream also removed shape functions `libhalo` named (`rad_gpu_shapes.h`), which only the link
+shows.
