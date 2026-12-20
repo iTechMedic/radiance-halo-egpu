@@ -4299,6 +4299,13 @@ ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
     HALO_PRIO_ONLY, cQuantActFp8G32, halo_rad_quant_act_fp8, nullptr, nullptr, nullptr, halo_shape_quant_act_fp8_g32),
 
+/* Local (aux device): the routed experts' clamp and MXFP8 quantiser on one pass, libr4d's row. */
+ROW_DEV_NOTUNE("relu2_clamped_quant_fp8_g32", "relu2_clamped_quant_fp8", "quant",
+    "fused clamped_relu2 + per-32 E4M3 activation quantiser (optional ue8m0 power-of-two scales, optional bf16 output, optional active_rows) for MXFP4 routed experts",
+    "n a multiple of 32 and group 32; eight columns a lane at 16-byte input pitches and bases, else four; a flat grid-stride launch over (row, group)",
+    "bf16 in, E4M3 codes + f32 scale per (row, 32 columns), optional bf16 out; the bytes of relu2_clamped_bf16 followed by quant_act_fp8_g32",
+    HALO_PRIO_ONLY, cQuantActFp8G32, halo_rad_relu2_clamped_quant_fp8, nullptr, nullptr, nullptr, halo_shape_relu2_clamped_quant_fp8),
+
 /* The rotated twin, for the four-bit expert weight only. At E4M3 a rotation is slightly worse
  * (four exponent bits already carry the outliers it removes); at four bits, sixteen levels spent
  * covering one outlier channel is the whole error. The trade pays off only with GPTQ: rotation

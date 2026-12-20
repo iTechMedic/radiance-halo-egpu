@@ -27,6 +27,8 @@
 #include "halo_fwht.h"
 #include "halo_chain.h"
 
+#include <cmath>
+
 namespace {
 
 constexpr uint32_t kWave = 32;
@@ -507,5 +509,153 @@ extern "C" int halo_rad_quant_cols_fp8(const RadArgs* a, RadStream stream) {
     hipLaunchKernelGGL(quant_cols_code_kernel, grid, dim3(kColThreads), 0, (hipStream_t)stream,
                        (const uint16_t*)x->data, (int)M, (int)n, (int)xl,
                        (const float*)a->scratch, (uint8_t*)y->data, (int)yl, (float*)sc->data);
+    return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
+}
+
+// ============================================================== relu2_clamped_quant_fp8 (group 32)
+// Local (aux device): NemoChonk's routed experts' clamp and their MXFP8 quantiser on one pass,
+// libr4d's relu2_clamped_quant_fp8_g32 for gfx1151: y = bf16(max(limit tanh(x / limit), 0)^2)
+// (halo_relu2_clamped.hip's relu2c, to the statement), then quant_act_fp8_g32_body's quantiser over
+// y, so the codes and scales are the two ops' to the bit and the bf16 plane between them is
+// neither written nor read back (`out_bf16`, when bound, still receives it).
+//
+// V columns a lane: 8 where every pitch and base allows a 16-byte load (four lanes a group, eight
+// groups a wave), else 4 (eight lanes a group, four groups a wave). The lanes of a group sit side
+// by side, so the group's amax is halo_xor_max over them. The grid is flat over (row, group) with
+// a grid-stride loop, as relu2_clamped's: a prefill's routed rows pass gridDim's 65535.
+// `active_rows`, when bound, caps the rows at the device's count (rows past it stay unwritten).
+namespace {
+
+__device__ __forceinline__ float rcq_bf(uint32_t h16) { return __uint_as_float(h16 << 16); }
+
+/* halo_relu2_clamped.hip's relu2c with its bf16 rounding of the result: the value the quantiser
+ * reads, and the high half of the word `out_bf16` stores. */
+__device__ __forceinline__ uint32_t rcq_relu2c(float v, float limit, float inv, int round) {
+    float t = limit * tanhf(inv != 0.0f ? v * inv : v / limit);
+    if (round) t = bf16w_hi(bf16_hi_rne_nan(t));   /* the high half alone is the bf16 */
+    if (!(t >= 0.0f) && !(t != t)) t = 0.0f;   /* max(t, 0), NaN propagating (libref's) */
+    return bf16_hi_rne_nan(t * t);
+}
+
+template <int V, bool UE8M0>
+__global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
+    const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint16_t* __restrict__ y, const int32_t* __restrict__ active_rows, uint32_t rows, uint32_t ng,
+    uint32_t xld, uint32_t qld, uint32_t sld, uint32_t yld, float limit, float inv, int round) {
+    static_assert(V == 8 || V == 4, "eight or four columns a lane");
+    constexpr uint32_t kLpg = 32u / (uint32_t)V;          /* lanes a group */
+    constexpr uint32_t kGpw = kWave / kLpg;               /* groups a wave */
+    constexpr uint32_t kGpb = kWaves * kGpw;              /* groups a block */
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint32_t sub = lane / kLpg, slane = lane % kLpg;
+    if (active_rows) {
+        const int32_t ar = live_rows(active_rows);
+        rows = ar <= 0 ? 0u : min(rows, (uint32_t)ar);
+    }
+    const uint32_t total = rows * ng;
+    for (uint32_t g0 = blockIdx.x * kGpb + wave * kGpw + sub; g0 < total;
+         g0 += gridDim.x * kGpb) {
+        const uint32_t r = g0 / ng, kb = g0 - r * ng;
+        const uint32_t c0 = kb * 32u + slane * (uint32_t)V;
+        const uint16_t* xr = x + (size_t)r * xld + c0;
+        uint32_t h[V];
+        if constexpr (V == 8) {
+            const uint4 in = *(const uint4*)xr;
+            const uint32_t w[4] = { in.x, in.y, in.z, in.w };
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                h[2 * p]     = rcq_relu2c(bf16w_lo(w[p]), limit, inv, round);
+                h[2 * p + 1] = rcq_relu2c(bf16w_hi(w[p]), limit, inv, round);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < V; ++j) h[j] = rcq_relu2c(rcq_bf(xr[j]), limit, inv, round);
+        }
+        if (y) {
+            uint16_t* yr = y + (size_t)r * yld + c0;
+#pragma unroll
+            for (int j = 0; j < V; ++j) yr[j] = (uint16_t)(h[j] >> 16);
+        }
+        float v[V], m = 0.0f;
+#pragma unroll
+        for (int j = 0; j < V; ++j) {
+            v[j] = bf16w_hi(h[j]);
+            m = fmaxf(m, fabsf(v[j]));
+        }
+        m = halo_xor_max<(int)kLpg>(m);
+        const float sc = m > 0.0f
+            ? (UE8M0 ? ue8m0_ceil(m * (1.0f / 448.0f)) : m * (1.0f / 448.0f))
+            : 1.0f;
+        if (slane == 0) s[(size_t)r * sld + kb] = sc;
+        const float isc = 1.0f / sc;
+        uint8_t* qr = q + (size_t)r * qld + c0;
+#pragma unroll
+        for (int j = 0; j < V; j += 4) {
+            int pk = 0;
+            pk = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(v[j] * isc, -448.0f), 448.0f),
+                                          fminf(fmaxf(v[j + 1] * isc, -448.0f), 448.0f), pk, false);
+            pk = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(v[j + 2] * isc, -448.0f), 448.0f),
+                                          fminf(fmaxf(v[j + 3] * isc, -448.0f), 448.0f), pk, true);
+            *(uint32_t*)(qr + j) = (uint32_t)pk;
+        }
+    }
+}
+
+}  // namespace
+
+/* relu2_clamped_quant_fp8 over [M, n] bf16 rows: E4M3 codes [M, n], f32 scales [M, n / 32], the
+ * optional bf16 plane [M, n] and the optional 1-element i32 `active_rows`. */
+extern "C" int halo_rad_relu2_clamped_quant_fp8(const RadArgs* a, RadStream stream) {
+    const RadTensor* x = halo_opt(a, 0);
+    const RadTensor* q = halo_opt(a, 1);
+    const RadTensor* s = halo_opt(a, 2);
+    const RadTensor* y = halo_opt(a, 3);
+    const RadTensor* ar = halo_opt(a, 4);
+    if (!x || !q || !s || !x->data || !q->data || !s->data) return HALO_NO(RAD_E_INVAL);
+    if (y && !y->data) y = nullptr;
+    if (ar && !ar->data) ar = nullptr;
+    if (x->dtype != RAD_BF16 || q->dtype != RAD_F8E4M3 || s->dtype != RAD_F32 ||
+        (y && y->dtype != RAD_BF16) || (ar && ar->dtype != RAD_I32))
+        return HALO_NO(RAD_E_DTYPE);
+    if (ar && halo_numel(ar) < 1) return HALO_NO(RAD_E_SHAPE);
+    const double limit = halo_getf(a, "limit", 0.0);
+    if (!std::isfinite(limit) || !(limit > 0.0)) return HALO_NO(RAD_E_SHAPE);
+    const int round = halo_geti_or(a, "round", 0) != 0;
+    const bool ue8m0 = halo_geti_or(a, "ue8m0", 0) != 0;
+    const long long n = halo_geti_or(a, "n", q->rank ? q->shape[q->rank - 1] : 0);
+    if (halo_geti_or(a, "group", 32) != 32 || n <= 0 || (n & 31)) return HALO_NO(RAD_E_SHAPE);
+    const long long ng = n / 32;
+    long long rows = 0, qrows = 0, srows = 0, yrows = 0;
+    const long long xld = halo_rows_pitch(x, n, &rows);
+    const long long qld = halo_rows_pitch(q, n, &qrows);
+    const long long sld = halo_rows_pitch(s, ng, &srows);
+    const long long yld = y ? halo_rows_pitch(y, n, &yrows) : 0;
+    if (xld < 0 || qld < 0 || sld < 0 || yld < 0) return HALO_NO(RAD_E_STRIDE);
+    if (rows <= 0 || qrows < rows || srows < rows || (y && yrows < rows))
+        return HALO_NO(RAD_E_SHAPE);
+    /* A lane stores its codes a dword at a time. */
+    if ((qld & 3) || ((uintptr_t)q->data & 3u)) return HALO_NO(RAD_E_STRIDE);
+    /* The kernel's indices are 32-bit: rows x groups, and the widest pitch times the rows. */
+    const long long wide = xld > qld ? (xld > yld ? xld : yld) : (qld > yld ? qld : yld);
+    if (rows * ng > 0x7fffffffLL || wide > 0x7fffffffLL || sld > 0x7fffffffLL)
+        return HALO_NO(RAD_E_SHAPE);
+    const bool v8 = (xld & 7) == 0 && ((uintptr_t)x->data & 15u) == 0;
+    const float lf = (float)limit;
+    int ex = 0;
+    const float inv = std::frexp(lf, &ex) == 0.5f && ex > -125 && ex < 126 ? std::ldexp(1.0f, 1 - ex)
+                                                                         : 0.0f;
+    const long long gpb = (long long)kWaves * (v8 ? 8 : 4);
+    const long long blks = (rows * ng + gpb - 1) / gpb;
+    const dim3 grid((uint32_t)(blks < 1 ? 1 : blks > 8192 ? 8192 : blks));
+#define HALO_RCQ(V_, UE_)                                                                        \
+    HALO_EMIT(stream, (relu2_clamped_quant_fp8_g32_kernel<V_, UE_>), grid, dim3(kThreads), 0,    \
+              (const uint16_t*)x->data, (uint8_t*)q->data, (float*)s->data,                      \
+              y ? (uint16_t*)y->data : nullptr, ar ? (const int32_t*)ar->data : nullptr,         \
+              (uint32_t)rows, (uint32_t)ng, (uint32_t)xld, (uint32_t)qld, (uint32_t)sld,         \
+              (uint32_t)yld, lf, inv, round)
+    const int rc = v8 ? (ue8m0 ? HALO_RCQ(8, true) : HALO_RCQ(8, false))
+                      : (ue8m0 ? HALO_RCQ(4, true) : HALO_RCQ(4, false));
+#undef HALO_RCQ
+    if (rc != RAD_OK) return HALO_NO(RAD_E_DEVICE);
     return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
 }

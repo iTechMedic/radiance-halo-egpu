@@ -388,9 +388,9 @@ TEST(mistrallarge5_moe_aux_split_declares_two_instances_and_steps) {
      * gate_up (moe_gemm_q_relu2_fp8) and down. The declared alternates are not issued. */
     CHECK_EQ(count_issued(issued, "moe_gemm_q"), 3);
     CHECK_EQ(count_issued(issued, "moe_gemm_q_relu2_fp8"), 1);
-    CHECK_EQ(count_issued(issued, "relu2_clamped_quant_fp8"), 0);   /* the aux arm keeps the two ops apart */
+    CHECK_EQ(count_issued(issued, "relu2_clamped_quant_fp8"), 1);
     CHECK_EQ(count_issued(issued, "moe_gather"), 2);
-    CHECK_EQ(count_issued(issued, "relu2_clamped"), 2);   /* the aux arm's and the shared expert's */
+    CHECK_EQ(count_issued(issued, "relu2_clamped"), 1);   /* the shared expert's */
 }
 
 TEST(mistrallarge5_moe_expert_window_and_latent_reduce_before_the_norm) {

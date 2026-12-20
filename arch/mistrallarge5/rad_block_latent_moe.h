@@ -560,7 +560,7 @@ struct NemoChonkMoe {
          * so an unused eff.x would otherwise stay pinned across the entire arena lifetime). */
         m.egu = decl_b(b, nm.f("mistrallarge5_moe.egu%s", c.tag), RAD_BF16,
                        { slots, s.expert_ff }, RAD_BUF_TRANSIENT, xdom);
-        const bool need_eff_x = plain || !(s.clamp > 0.0 && (s.expert_ff & 31) == 0 &&
+        const bool need_eff_x = !(s.clamp > 0.0 && (s.expert_ff & 31) == 0 &&
                                            rad_op_declared(b, "relu2_clamped_quant_fp8"));
         if (need_eff_x) {
             m.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff%s", c.tag), RAD_BF16,

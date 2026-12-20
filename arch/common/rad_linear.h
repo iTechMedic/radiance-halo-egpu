@@ -743,9 +743,6 @@ struct GateQuant {
     rad_buf active_rows_buf = 0;
     int64_t active_rows_off = 0;
     bool    clamped_fp8 = false;
-    /* Local (aux device): keep relu2_clamped and quant_act_fp8 as two ops, for a kernel library
-     * without the fused relu2_clamped_quant_fp8 (libhalo). Set before declare. */
-    bool    split_clamped_fp8 = false;
 
     /* Set before declare: the product in bf16 alone, as for bf16 linears, for a consumer that
      * quantises its input itself (an int8 linear's op_q). */
@@ -862,7 +859,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
             return RAD_E_INVAL;
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
         if (clipped && !bf16 && !rot && !a.q8_fed && a.ue8m0 && a.cg() == 32 && (n & 31) == 0 &&
-            !split_clamped_fp8 && rad_op_declared(b, "relu2_clamped_quant_fp8")) {
+            rad_op_declared(b, "relu2_clamped_quant_fp8")) {
             op = RAD_OP(b, "relu2_clamped_quant_fp8",
                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
                                    RAD_F64("limit", limit), RAD_INT("round", relu2_round ? 1 : 0),

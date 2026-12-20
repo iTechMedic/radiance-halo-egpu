@@ -46,6 +46,19 @@ extern "C" int halo_shape_quant_act_fp8_g32(const RadParam* p, int n_p, int oper
     RAD_SHAPE_PICK(l);
 }
 
+/* relu2_clamped_quant_fp8 (group 32): the input, the codes, the scale per 32 columns, the optional
+ * bf16 plane and the optional one-element row count. libr4d's description. */
+extern "C" int halo_shape_relu2_clamped_quant_fp8(const RadParam* p, int n_p, int operand,
+                                                  RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), g = pi(p, n_p, "group", 32);
+    if (M <= 0 || n <= 0 || g <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n), opd((uint32_t)RAD_F8E4M3, M, n),
+                             opd((uint32_t)RAD_F32, M, (n + g - 1) / g), opd(D, M, n),
+                             opd((uint32_t)RAD_I32, 1) };
+    RAD_SHAPE_PICK(l);
+}
+
 /* plane_copy: src, ref and dst at [M, n] (dst may be one plane of a larger buffer at issue). */
 extern "C" int halo_shape_plane_copy(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");

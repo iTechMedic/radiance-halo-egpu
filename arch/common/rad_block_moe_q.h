@@ -2098,7 +2098,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * active_rows caps it at eoff[n_expert]. Skipping the MXFP4 tail zero-fill avoids writing
      * those unused rows. */
     /* Local (aux device): not on the aux card, whose kernel library zero-fills as before and
-     * whose clamp and quantiser are separate ops over the live rows. */
+     * whose clamp and quantiser run over the live rows pass_aux gives them. */
     const bool ep_no_tail = !aux && c.n_expert < c.n_expert_all && cohorts.size() == 1 &&
                             prot.empty() &&
                             !c.calib && !c.calib_exp_hook.fn && ncls == 2 && !c.cyclic6;
@@ -2167,9 +2167,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     Geom gx = g;
     gx.w_bf16 = false;
     gq_exp.relu2_round = c.relu2_round != 0;
-    /* Local (aux device): the aux card's library has the clamp and the quantiser as two ops, and
-     * pass_aux issues them over the live rows itself. */
-    gq_exp.split_clamped_fp8 = aux;
+    /* Local (aux device): pass_aux issues the aux card's clamp and quantiser over its live rows
+     * itself, so it binds no `active_rows`. */
     if (!aux && c.n_expert < c.n_expert_all) {
         gq_exp.active_rows_buf = w.eoff;
         gq_exp.active_rows_off = c.n_expert;

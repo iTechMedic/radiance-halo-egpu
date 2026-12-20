@@ -780,6 +780,7 @@ int halo_rad_gemm_i8a8_rb32_tiled(const RadArgs*, RadStream);
 int halo_rad_quant_act_i8g(const RadArgs*, RadStream);
 int halo_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 int halo_rad_quant_act_fp8   (const RadArgs*, RadStream);
+int halo_rad_relu2_clamped_quant_fp8(const RadArgs*, RadStream);
 int halo_rad_had_quant_act_fp8 (const RadArgs*, RadStream);
 int halo_rad_givens_rotate (const RadArgs*, RadStream);
 int halo_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
@@ -1183,6 +1184,7 @@ int halo_shape_gdn_gated_norm_had_quant_i8(const RadParam*, int, int operand,
                                           RadOpdDesc*);
 int halo_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_quant_act_fp8_g32  (const RadParam*, int, int operand, RadOpdDesc*);
+int halo_shape_relu2_clamped_quant_fp8(const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_rmsnorm_quant_fp8  (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_gated_quant_fp8    (const RadParam*, int, int operand, RadOpdDesc*);
 int halo_shape_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
