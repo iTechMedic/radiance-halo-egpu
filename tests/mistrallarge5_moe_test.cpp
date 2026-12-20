@@ -189,11 +189,13 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     REQUIRE_EQ(r.declare(&b, nc_geom()), RAD_OK);
     const std::vector<std::string> want = {
         "rmsnorm", "rmsnorm",                                     /* the plugin's two inputs */
-        "gemm_nt", "relu2_clamped", "gemm_nt",                    /* the shared expert, first */
         "gemm_nt", "quant_act_fp8",                               /* down_proj, MXFP8 codes */
         "gemm_nt_f32", "router_sigmoid_topk",                     /* the router over shortcut */
-        "moe_scatter", "moe_gemm_q", "relu2_clamped", "quant_act_fp8", "moe_gemm_q", "moe_gather",
+        "moe_scatter_inv", "moe_gemm_q", "relu2_clamped_quant_fp8", "moe_gemm_q_relu2_fp8",
+        "moe_gemm_q", "moe_gather_inv",
+        "router_sigmoid_topk_scatter",
         "rmsnorm", "gemm_nt",                                     /* latent norm, up_proj */
+        "gemm_nt", "relu2_clamped", "gemm_nt",                    /* the shared expert */
         "add" };
     const std::vector<std::string> got = op_names(b);
     if (join(got) != join(want)) fprintf(stderr, "    declared: %s\n", join(got).c_str());
@@ -219,8 +221,8 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     CHECK(rg->reads.size() >= 1 && rg->reads[0] == r.w.shortcut.x);
 
     /* The latent projections are plain BF16 linears (§6.3), down over the shortcut. */
-    const RecOp* fc1 = nth_op(b, "gemm_nt", 2);
-    const RecOp* fc2 = nth_op(b, "gemm_nt", 3);
+    const RecOp* fc1 = nth_op(b, "gemm_nt", 0);
+    const RecOp* fc2 = nth_op(b, "gemm_nt", 1);
     CHECK_EQ(pint(fc1, "N"), 768);
     CHECK_EQ(pint(fc1, "K"), 3072);
     CHECK(fc1->reads.size() >= 1 && fc1->reads[0] == r.w.shortcut.x);
@@ -232,9 +234,10 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
              std::string("layers.5.routed_expert_up_proj.weight"));
 
     /* MXFP8 activations (32, E8M0) and MXFP4 experts on both GEMMs, ungated: w1 is expert_ff
-     * wide, read from `w1`, and the expert activation is the bf16-rounded clamp at 16. */
+     * wide, read from `w1`, and the expert activation is the fused bf16-rounded clamp + FP8 quant. */
     const RecOp* q_lat = nth_op(b, "quant_act_fp8", 0);
-    const RecOp* q_eff = nth_op(b, "quant_act_fp8", 1);
+    const RecOp* q_eff = nth_op(b, "relu2_clamped_quant_fp8", 0);
+    REQUIRE(q_lat != nullptr && q_eff != nullptr);
     for (const RecOp* q : { q_lat, q_eff }) {
         CHECK_EQ(pint(q, "group"), 32);
         CHECK_EQ(pint(q, "ue8m0"), 1);
@@ -242,6 +245,8 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     CHECK_EQ(pint(q_lat, "n"), 768);
     CHECK_EQ(pint(q_eff, "n"), 4096);
     CHECK_EQ(param(q_eff, "M")->ihi, 256 * 10);
+    CHECK_NEAR(pflt(q_eff, "limit"), 16.0, 0);
+    CHECK_EQ(pint(q_eff, "round"), 1);
     const RecOp* eg = nth_op(b, "moe_gemm_q", 0);
     const RecOp* ed = nth_op(b, "moe_gemm_q", 1);
     CHECK_EQ(pstr(eg, "dtype"), std::string("mxfp4a8"));
@@ -252,12 +257,24 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     CHECK_EQ(pint(ed, "N"), 768);
     CHECK_EQ(pint(ed, "K"), 4096);
     CHECK_EQ(pint(ed, "a_group"), 32);
+    const RecOp* ef = find_op(b, "moe_gemm_q_relu2_fp8");
+    REQUIRE(ef != nullptr);
+    CHECK_EQ(pstr(ef, "dtype"), std::string("mxfp4a8"));
+    CHECK_EQ(pint(ef, "N"), 4096);
+    CHECK_EQ(pint(ef, "K"), 768);
+    CHECK_EQ(pint(ef, "a_group"), 32);
+    CHECK_EQ(pint(ef, "parts"), 1);
+    CHECK_NEAR(pflt(ef, "limit"), 16.0, 0);
+    CHECK_EQ(pint(ef, "round"), 1);
+    CHECK_EQ(pint(ef, "out_group"), 32);
+    CHECK_EQ(pint(ef, "ue8m0"), 1);
     CHECK_EQ(join(find_map(b, nm_exp(1, 0).c_str())->src),
              std::string("layers.5.experts.0.w1.weight"));
-    const RecOp* ar = nth_op(b, "relu2_clamped", 1);
-    CHECK_NEAR(pflt(ar, "limit"), 16.0, 0);
-    CHECK_EQ(pint(ar, "round"), 1);
-    CHECK_EQ(pint(ar, "n"), 4096);
+    const RecOp* sa = nth_op(b, "relu2_clamped", 0);
+    REQUIRE(sa != nullptr);
+    CHECK_NEAR(pflt(sa, "limit"), 16.0, 0);
+    CHECK(!param(sa, "round"));
+    CHECK_EQ(pint(sa, "n"), 4096);
 
     /* routed_expert_norm over the latent at eps 1e-5, then up; the shared expert's clamp squares
      * in f32 (no `round`), and the combine adds it into the block output. */
@@ -266,18 +283,14 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     CHECK_NEAR(pflt(ln, "eps"), 1e-5, 1e-12);
     CHECK_EQ(join(find_map(b, "blk.1.ffn_latent_norm.weight")->src),
              std::string("layers.5.routed_expert_norm.weight"));
-    const RecOp* sa = nth_op(b, "relu2_clamped", 0);
-    CHECK(!param(sa, "round"));
-    CHECK_EQ(pint(sa, "n"), 4096);
-    CHECK_EQ(pint(nth_op(b, "gemm_nt", 0), "N"), 4096);
-    CHECK_EQ(pint(nth_op(b, "gemm_nt", 1), "K"), 4096);
-    CHECK(nth_op(b, "gemm_nt", 0)->reads[0] == r.w.in.x);
+    CHECK_EQ(pint(nth_op(b, "gemm_nt", 2), "N"), 4096);
+    CHECK_EQ(pint(nth_op(b, "gemm_nt", 3), "K"), 4096);
+    CHECK(nth_op(b, "gemm_nt", 2)->reads[0] == r.w.in.x);
     CHECK_EQ(join(find_map(b, "blk.1.ffn_up_shexp.weight")->src),
              std::string("layers.5.shared_experts.w1.weight"));
     CHECK_EQ(join(find_map(b, "blk.1.ffn_down_shexp.weight")->src),
              std::string("layers.5.shared_experts.w2.weight"));
     CHECK_EQ(count_op(b, "all_reduce"), 0);
-    CHECK_EQ(count_op(b, "all_reduce2"), 0);
     CHECK_EQ(count_op(b, "act_mul"), 0);
     CHECK_EQ(find_b(b, "mistrallarge5_moe.latent.s")->d.shape[1], 768 / 32);
     CHECK_EQ(find_b(b, "mistrallarge5_moe.eff.s")->d.shape[1], 4096 / 32);
@@ -301,12 +314,12 @@ TEST(mistrallarge5_moe_steps_in_declaration_order_and_lint_clean) {
                 const std::vector<std::string> got = issued_ops(b, *v[0]);
                 const int64_t T = k->b.n_tok;
                 const int64_t passes = rows > 0 ? (T + rows - 1) / rows : 1;
-                /* Per layer: down_proj, quant, 8 routed per pass (router 2 + scatter, gemm, act,
-                 * quant, gemm, gather), norm, up_proj, shared 3, add. */
-                CHECK_EQ((int64_t)got.size(),
-                         2 + 2 * (2 + 8 * passes + 2 + 3 + (combine ? 1 : 0)));
-                CHECK_EQ(count_issued(got, "relu2_clamped"), (int)(2 * (passes + 1)));
-                if (rows == 0) CHECK_EQ(join(got), join(op_names(b)));
+                /* Per layer: down_proj, quant, routed pass (router + fused topk_scatter or
+                 * topk+scatter + moe_gemm_q_relu2_fp8 + gemm + gather), norm, up_proj,
+                 * shared 3, add. */
+                CHECK_EQ(count_issued(got, "moe_gemm_q_relu2_fp8"), (int)(2 * passes));
+                CHECK_EQ(count_issued(got, "relu2_clamped_quant_fp8"), 0);
+                CHECK_EQ(count_issued(got, "relu2_clamped"), 2);
             }
         }
 }
@@ -371,10 +384,13 @@ TEST(mistrallarge5_moe_aux_split_declares_two_instances_and_steps) {
     g_fake_aux = false;
     const std::vector<std::string> issued = issued_ops(b, *v[0]);
     fprintf(stderr, "    aux split issued: %s\n", join(issued).c_str());
-    CHECK_EQ(count_issued(issued, "moe_gemm_q"), 4);
+    /* The aux arm: gate_up, clamp and codes, down. The partner on the rank's card: the fused
+     * gate_up (moe_gemm_q_relu2_fp8) and down. The declared alternates are not issued. */
+    CHECK_EQ(count_issued(issued, "moe_gemm_q"), 3);
+    CHECK_EQ(count_issued(issued, "moe_gemm_q_relu2_fp8"), 1);
+    CHECK_EQ(count_issued(issued, "relu2_clamped_quant_fp8"), 0);   /* the aux arm keeps the two ops apart */
     CHECK_EQ(count_issued(issued, "moe_gather"), 2);
-    CHECK_EQ(count_issued(issued, "relu2_clamped"), 3);   /* two routed arms and the shared */
-    CHECK_EQ(issued.size(), got.size());
+    CHECK_EQ(count_issued(issued, "relu2_clamped"), 2);   /* the aux arm's and the shared expert's */
 }
 
 TEST(mistrallarge5_moe_expert_window_and_latent_reduce_before_the_norm) {
@@ -385,63 +401,39 @@ TEST(mistrallarge5_moe_expert_window_and_latent_reduce_before_the_norm) {
             MoeRig r;
             REQUIRE_EQ(r.declare(&b, nc_geom(world, rank)), RAD_OK);
             const int64_t ne = 512 / world, base = rank * ne;
-            const RecOp* sc = find_op(b, "moe_scatter");
+            const RecOp* sc = find_op(b, "moe_scatter_inv");
             CHECK_EQ(pint(sc, "n_expert"), ne);
             CHECK_EQ(pint(sc, "expert_base"), base);
             for (int i = 0; i < 2; ++i)
                 CHECK_EQ(pint(nth_op(b, "moe_gemm_q", i), "n_expert"), ne);
+            const RecOp* ef = find_op(b, "moe_gemm_q_relu2_fp8");
+            REQUIRE(ef != nullptr);
+            CHECK_EQ(pint(ef, "n_expert"), ne);
+            CHECK_EQ(pint(ef, "no_zero_tail"), 1);
             CHECK(find_w(b, nm_exp(1, base)) != nullptr);
             CHECK(find_w(b, nm_exp(1, base + ne - 1)) != nullptr);
             if (base > 0) CHECK(find_w(b, nm_exp(1, base - 1)) == nullptr);
             if (base + ne < 512) CHECK(find_w(b, nm_exp(1, base + ne)) == nullptr);
-            /* Two collectives: the tensor-parallel shared expert's over the hidden width after
-             * its w2, then the 768-wide latent's between the gather and the norm. At three
-             * ranks and more, steps of decode and verify height (8 sequences, no speculation:
-             * 8 rows) take both in one all_reduce2 in the latent's place instead. */
+            /* Two collectives: the 768-wide latent sum between gather and norm, plus one combined
+             * 3072-wide all-reduce after fc2 + shared partial sum. */
             REQUIRE_EQ(count_op(b, "all_reduce"), 2);
-            const RecOp* sar = find_op(b, "all_reduce");
-            CHECK_EQ(param(sar, "numel")->ival, 3072);
-            CHECK_EQ(pint(sar, "world_size"), world);
-            const RecOp* ar = nth_op(b, "all_reduce", 1);
+            const RecOp* ar = nth_op(b, "all_reduce", 0);
+            const RecOp* ar2 = nth_op(b, "all_reduce", 1);
             CHECK_EQ(param(ar, "numel")->ival, 768);
             CHECK_EQ(pint(ar, "world_size"), world);
-            const int64_t merged = world > 2 ? 8 : 0;
-            REQUIRE_EQ(count_op(b, "all_reduce2"), merged ? 1 : 0);
-            if (merged) {
-                const RecOp* a2 = find_op(b, "all_reduce2");
-                CHECK_EQ(pint(a2, "n1"), 768);
-                CHECK_EQ(pint(a2, "n2"), 3072);
-                CHECK_EQ(param(a2, "numel")->ihi, merged * (768 + 3072));
-                CHECK_EQ(pint(a2, "world_size"), world);
-            }
-            /* The shared expert, ff / world a rank: w1 row-sharded, w2 column-sharded. */
-            const RecWeight* su = find_w(b, "blk.1.ffn_up_shexp.weight");
-            const RecWeight* sd = find_w(b, "blk.1.ffn_down_shexp.weight");
-            REQUIRE(su != nullptr && sd != nullptr);
-            CHECK_EQ((int)su->d.shard, (int)RAD_SHARD_ROW);
-            CHECK_EQ((int)sd->d.shard, (int)RAD_SHARD_COL);
-            CHECK_EQ(su->d.shape[0], (int64_t)4096 / world);
-            CHECK_EQ(sd->d.shape[1], (int64_t)4096 / world);
+            CHECK_EQ(param(ar2, "numel")->ival, 3072);
+            CHECK_EQ(pint(ar2, "world_size"), world);
             g_moe = &r;
             auto kits = step_kits(b);
             for (const auto& k : kits) {
                 auto v = run_passes(b, moe_step, { k.get() }, rank, world);
                 CHECK_PASSES(b, v);
                 const std::vector<std::string> got = issued_ops(b, *v[0]);
-                const bool one = k->b.n_tok <= merged;
-                CHECK_EQ(count_issued(got, "all_reduce"), one ? 0 : 2);
-                CHECK_EQ(count_issued(got, "all_reduce2"), one ? 1 : 0);
-                /* The latent's (or the pair's) between the gather and the norm. */
-                const char* lat_ar = one ? "all_reduce2" : "all_reduce";
-                const auto at = std::find(got.rbegin(), got.rend(), lat_ar).base() - 1 - got.begin();
+                CHECK_EQ(count_issued(got, "all_reduce"), 2);
+                const auto at = std::find(got.begin(), got.end(), "all_reduce") - got.begin();
                 REQUIRE(at > 0 && (size_t)at + 1 < got.size());
-                CHECK_EQ(got[(size_t)at - 1], std::string("moe_gather"));
+                CHECK_EQ(got[(size_t)at - 1], std::string("moe_gather_inv"));
                 CHECK_EQ(got[(size_t)at + 1], std::string("rmsnorm"));
-                if (!one) {
-                    const auto at2 = std::find(got.begin(), got.end(), "all_reduce") - got.begin();
-                    REQUIRE(at2 > 0 && at2 < at);
-                    CHECK_EQ(got[(size_t)at2 - 1], std::string("gemm_nt"));   /* the shared w2 */
-                }
             }
         }
     /* 512 experts do not split evenly over three ranks. */
@@ -527,10 +519,10 @@ TEST(clamped_relu2_gate_quant_and_moe_q_contract) {
         GateQuant q;
         q.relu2_round = true;
         REQUIRE_EQ(q.declare(&b, g, gu, a, 256, "relu2", 0, true, false, 16.0), RAD_OK);
-        CHECK_EQ(join(op_names(b)), join({ "relu2_clamped", "quant_act_fp8" }));
-        CHECK_EQ(pint(find_op(b, "relu2_clamped"), "round"), 1);
-        CHECK_EQ(pint(find_op(b, "quant_act_fp8"), "group"), 32);
-        CHECK_EQ(pint(find_op(b, "quant_act_fp8"), "ue8m0"), 1);
+        CHECK_EQ(join(op_names(b)), join({ "relu2_clamped_quant_fp8" }));
+        CHECK_EQ(pint(find_op(b, "relu2_clamped_quant_fp8"), "round"), 1);
+        CHECK_EQ(pint(find_op(b, "relu2_clamped_quant_fp8"), "group"), 32);
+        CHECK_EQ(pint(find_op(b, "relu2_clamped_quant_fp8"), "ue8m0"), 1);
         /* SwiGLU's knobs mean nothing to relu^2. */
         GateQuant bad;
         CHECK_EQ(bad.declare(&b, g, gu, a, 256, "relu2", 0, true, false, 16.0, true), RAD_E_INVAL);
@@ -611,6 +603,155 @@ TEST(mistrallarge5_ffn_issues_every_op_with_the_operand_count_its_schema_declare
     CHECK(lib.ops.count("relu2_clamped") == 1);
     for (const std::string& u : uncovered) fprintf(stderr, "    uncovered: %s\n", u.c_str());
     CHECK(uncovered.empty());
+}
+
+TEST(mistrallarge5_moe_fuses_bf16_router_gemm_at_decode_heights) {
+    RadBuilder b;
+    nc_encs(b);
+    b.encs.push_back({ "glm_router.weight", rad_enc_plain(RAD_BF16) });
+    MoeRig r;
+    REQUIRE_EQ(r.declare(&b, nc_geom()), RAD_OK);
+    const RecOp* sg = find_op(b, "router_sigmoid_gemm_topk_scatter");
+    REQUIRE(sg != nullptr);
+    CHECK_EQ(pint(sg, "K"), 3072);
+    CHECK_EQ(pint(sg, "n_expert"), 512);
+    CHECK_EQ(pint(sg, "top_k"), 10);
+    CHECK_EQ(param(sg, "M")->ihi, 64);
+
+    g_moe = &r;
+    auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    auto b64 = kit(b, {}, { 64 });
+    auto mid = kit(b, {}, { 80 });
+    auto big = kit(b, {}, { 256 });
+    auto v = run_passes(b, moe_step, { dec.get(), b64.get(), mid.get(), big.get() });
+    CHECK_PASSES(b, v);
+    /* T=4 and T=64 (<=64): fused GEMM+sigmoid+scatter, no separate gemm_nt_f32 or scatter. */
+    for (int idx : { 0, 1 }) {
+        const auto got = issued_ops(b, *v[idx]);
+        CHECK_EQ(count_issued(got, "router_sigmoid_gemm_topk_scatter"), 1);
+        CHECK_EQ(count_issued(got, "gemm_nt_f32"), 0);
+        CHECK_EQ(count_issued(got, "router_sigmoid_topk_scatter"), 0);
+    }
+    /* T=80 (65..102): split gemm_nt_f32 + router_sigmoid_topk_scatter. */
+    const auto got_mid = issued_ops(b, *v[2]);
+    CHECK_EQ(count_issued(got_mid, "router_sigmoid_gemm_topk_scatter"), 0);
+    CHECK_EQ(count_issued(got_mid, "gemm_nt_f32"), 1);
+    CHECK_EQ(count_issued(got_mid, "router_sigmoid_topk_scatter"), 1);
+    /* T=256 (>102): split gemm_nt_f32 + router_sigmoid_topk + moe_scatter_inv. */
+    const auto got_big = issued_ops(b, *v[3]);
+    CHECK_EQ(count_issued(got_big, "router_sigmoid_gemm_topk_scatter"), 0);
+    CHECK_EQ(count_issued(got_big, "gemm_nt_f32"), 1);
+    CHECK_EQ(count_issued(got_big, "router_sigmoid_topk"), 1);
+    CHECK_EQ(count_issued(got_big, "moe_scatter_inv"), 1);
+}
+
+TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+
+    auto setup_i8_encs = [&](RadBuilder& b, bool with_moe) {
+        if (with_moe) nc_encs(b);
+        for (const char* stem : { "ffn_latent_in.weight", "ffn_latent_out.weight",
+                                  "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+                                  "ffn_up.weight", "ffn_down.weight" })
+            b.encs.push_back({ stem, i8h });
+    };
+
+    auto make_i8_geom = [&](int world = 2) {
+        Geom g = nc_geom(world, 0, 256, false);
+        g.i8_group = 128;
+        return g;
+    };
+
+    /* MoE: fuses fc1 + lat_q into gemm_nt_q_quant_fp8 and shared up + act into
+     * gemm_nt_q_relu2_had_i8g for T <= 64, falling back for T > 64. */
+    {
+        RadBuilder b;
+        setup_i8_encs(b, true);
+        MoeRig r;
+        const Geom g = make_i8_geom(2);
+        r.g = g;
+        REQUIRE_EQ(NemoChonkMoe::expert_window(r.s, g.world, g.rank, &r.cfg), RAD_OK);
+        REQUIRE_EQ(r.in.declare(&b, r.nm, g), RAD_OK);
+        /* Mimic the arch plugin's rotated-int8 producer feeding shortcut and in. */
+        r.in.shortcut.q8_fed = r.in.shortcut.q8_rot = true;
+        r.in.shortcut.g8 = 128;
+        r.in.shortcut.q8 = decl_b(&b, r.nm.f("shortcut.q8"), RAD_I8, { g.max_tok, g.n_embd });
+        r.in.shortcut.s8 = decl_b(&b, r.nm.f("shortcut.s8"), RAD_F32, { g.max_tok, g.n_embd / 128 });
+        r.in.in.q8_fed = r.in.in.q8_rot = true;
+        r.in.in.g8 = 128;
+        r.in.in.q8 = decl_b(&b, r.nm.f("ffn_in.q8"), RAD_I8, { g.max_tok, g.n_embd });
+        r.in.in.s8 = decl_b(&b, r.nm.f("ffn_in.s8"), RAD_F32, { g.max_tok, g.n_embd / 128 });
+        r.w.shortcut = r.in.shortcut;
+        r.w.in = r.in.in;
+        r.w.out = r.in.out;
+        REQUIRE_EQ(NemoChonkMoe::declare_wire(&b, r.nm, g, r.s, r.cfg, &r.w), RAD_OK);
+        r.layers.resize(1);
+        REQUIRE_EQ(r.layers[0].declare(&b, r.nm, g, 1, r.s, r.cfg, r.w, "layers.5"), RAD_OK);
+
+        const RecOp* fc1f = find_op(b, "gemm_nt_q_quant_fp8");
+        const RecOp* upf  = find_op(b, "gemm_nt_q_relu2_had_i8g");
+        REQUIRE(fc1f != nullptr && upf != nullptr);
+        CHECK_EQ(param(fc1f, "M")->ihi, 64);
+        CHECK_EQ(pint(fc1f, "N"), 768);
+        CHECK_EQ(pint(fc1f, "K"), 3072);
+        CHECK_EQ(pint(fc1f, "out_group"), 32);
+        CHECK_EQ(pint(fc1f, "ue8m0"), 1);
+        CHECK_EQ(param(upf, "M")->ihi, 64);
+        CHECK_EQ(pint(upf, "N"), 2048);
+        CHECK_EQ(pint(upf, "K"), 3072);
+        CHECK_NEAR(pflt(upf, "limit"), 16.0, 0);
+        CHECK_EQ(pint(upf, "round"), 0);
+
+        g_moe = &r;
+        auto dec = kit(b, { 1, 1, 1, 1 }, {});
+        auto pre = kit(b, {}, { 128 });
+        auto v = run_passes(b, moe_step, { dec.get(), pre.get() }, 0, 2);
+        const auto got_dec = issued_ops(b, *v[0]);
+        const auto got_pre = issued_ops(b, *v[1]);
+        CHECK_EQ(count_issued(got_dec, "gemm_nt_q_quant_fp8"), 1);
+        CHECK_EQ(count_issued(got_dec, "quant_act_fp8"), 0);
+        CHECK_EQ(count_issued(got_dec, "gemm_nt_q_relu2_had_i8g"), 1);
+        CHECK_EQ(count_issued(got_dec, "relu2_clamped_had_quant_i8g"), 0);
+        CHECK_EQ(count_issued(got_pre, "gemm_nt_q_quant_fp8"), 0);
+        CHECK_EQ(count_issued(got_pre, "quant_act_fp8"), 1);
+        CHECK_EQ(count_issued(got_pre, "gemm_nt_q_relu2_had_i8g"), 0);
+        CHECK_EQ(count_issued(got_pre, "relu2_clamped_had_quant_i8g"), 1);
+    }
+
+    /* Dense FFN: fuses up + act into gemm_nt_q_relu2_had_i8g for T <= 64, fallback for T > 64. */
+    {
+        RadBuilder b;
+        setup_i8_encs(b, false);
+        DenseRig r;
+        const Geom g = make_i8_geom(2);
+        r.g = g;
+        REQUIRE_EQ(r.in.declare(&b, r.nm, g), RAD_OK);
+        r.in.in.q8_fed = r.in.in.q8_rot = true;
+        r.in.in.g8 = 128;
+        r.in.in.q8 = decl_b(&b, r.nm.f("ffn_in.q8"), RAD_I8, { g.max_tok, g.n_embd });
+        r.in.in.s8 = decl_b(&b, r.nm.f("ffn_in.s8"), RAD_F32, { g.max_tok, g.n_embd / 128 });
+        r.w.in = r.in.in;
+        r.w.out = r.in.out;
+        REQUIRE_EQ(NemoChonkDense::declare_wire(&b, r.nm, g, r.s, &r.w), RAD_OK);
+        REQUIRE_EQ(r.blk.declare(&b, r.nm, g, 1, r.s, r.w, "layers.1"), RAD_OK);
+
+        const RecOp* upf = find_op(b, "gemm_nt_q_relu2_had_i8g");
+        REQUIRE(upf != nullptr);
+        CHECK_EQ(pint(upf, "N"), 6144);
+        CHECK_EQ(pint(upf, "K"), 3072);
+
+        g_dense = &r;
+        auto dec = kit(b, { 1, 1, 1, 1 }, {});
+        auto pre = kit(b, {}, { 128 });
+        auto v = run_passes(b, dense_step, { dec.get(), pre.get() }, 0, 2);
+        const auto got_dec = issued_ops(b, *v[0]);
+        const auto got_pre = issued_ops(b, *v[1]);
+        CHECK_EQ(count_issued(got_dec, "gemm_nt_q_relu2_had_i8g"), 1);
+        CHECK_EQ(count_issued(got_dec, "relu2_clamped_had_quant_i8g"), 0);
+        CHECK_EQ(count_issued(got_pre, "gemm_nt_q_relu2_had_i8g"), 0);
+        CHECK_EQ(count_issued(got_pre, "relu2_clamped_had_quant_i8g"), 1);
+    }
 }
 
 RAD_TEST_MAIN()

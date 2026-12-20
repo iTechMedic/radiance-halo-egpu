@@ -30,19 +30,18 @@ extern "C" int halo_shape_moe_mxfp4_ag(const RadParam* p, int n_p, int operand, 
 }
 
 /* quant_act_fp8 at group 32 (quant_act_fp8_g32): the shared description declines every group but
- * 128 outside libr4d. The same four operands, the scale per 32 columns; `live` is not passed. */
+ * 128 outside libr4d. The same three operands, the scale per 32 columns. */
 extern "C" int halo_shape_quant_act_fp8_g32(const RadParam* p, int n_p, int operand,
                                             RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M");
     const int64_t n = pi(p, n_p, "n");
     const int64_t g = pi(p, n_p, "group", HALO_FP8_BLOCK);
-    if (g != 32) return halo_shape_quant_act_fp8_op(p, n_p, operand, out);
+    if (g != 32) return halo_shape_quant_act_fp8(p, n_p, operand, out);
     const uint32_t D = dt_act(p, n_p, "dtype");   /* the input's width; the output is E4M3 */
     const RadOpdDesc l[] = {
         opd(D, M, n),
         opd((uint32_t)RAD_F8E4M3, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
-        opd_none(),
     };
     RAD_SHAPE_PICK(l);
 }

@@ -53,22 +53,14 @@
  * [q|k|v] output, or a fused [decay|beta] projection -- with its own row stride. Inside a row the
  * elements must be dense at the last stride.
  *
- * The state contract is kda_update's and ssd_update's, by `state_form`. per_candidate (the
- * default): `prefill` reads and writes column 0 of state_idx, committing only the sequence's final
- * state; gdp_update's `verify` reads column num_accepted - 1 and writes every candidate token's
- * state to its own column. anchor (abi/rad_gdp_anchor.h): column 0 is the one committed state and
- * column width / 2 a scratch slot of replay records; `verify` replays the first num_accepted
- * records of the last window onto the anchor, publishes it at column 0, then runs its rows from
- * there, writing each row's record and the count instead of a state; a prefill (either op)
- * commits column 0 and clears the count. A negative read slot gives zero output and writes
- * nothing; `has_init` 0 starts from zero.
+ * The state contract is kda_update's and ssd_update's per-candidate form: `prefill` reads and
+ * writes column 0 of state_idx, committing only the sequence's final state; gdp_update's `verify`
+ * reads column num_accepted - 1 and writes every candidate token's state to its own column. A
+ * negative read slot gives zero output and writes nothing; `has_init` 0 starts from zero.
  */
 #include "ref_common.h"
 #include "ref_ops.h"
-#include "rad_pexp.h"
-#include "rad_gdp_anchor.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -104,18 +96,22 @@ bool rows_of_width(const RadTensor& t, int64_t T, int64_t width, Rows* out) {
 /* What both ops read, checked once. */
 struct Gdp {
     int64_t H = 0, K = 0, V = 0, n = 0, T = 0, N = 0, width = 0, slots = 0;
-    bool anchor = false;
-    /* The anchor form's record layout (abi/rad_gdp_anchor.h). */
-    int64_t groups = 0, gstr = 0, fstr = 0, tmax = 0;
-    float scale = 1, eps = 1e-6f;
-    Rows q, k, v, a, b, o;
+    float scale = 1, eps = 1e-6f, norm_eps = 1e-5f;
+    Rows q, k, v, a, b, o, z_gate, o_q, o_scale;
     const RadTensor *alog = nullptr, *dtb = nullptr, *state = nullptr, *idx = nullptr,
-                    *cu = nullptr, *accepted = nullptr, *init = nullptr;
+                    *cu = nullptr, *accepted = nullptr, *init = nullptr, *o_norm_w = nullptr;
+    const RadTensor *cw = nullptr, *cstate = nullptr, *cidx = nullptr;
+    int64_t cw_row = 0, cw_col = 1, cs_slot = 0, cs_ch = 0, cs_t = 1, cslots = 0, cslen = 0;
+    const RadTensor *in_x = nullptr, *ab_w = nullptr;
+    int64_t K_in = 0, in_x_rs = 0, in_x_cs = 1, ab_w_rs = 0, ab_w_cs = 1;
 
     int64_t begin(int64_t s) const { return ld_int(cu->dtype, cu->data, s * cu->stride[0]); }
     int64_t end(int64_t s) const { return ld_int(cu->dtype, cu->data, (s + 1) * cu->stride[0]); }
     int64_t slot(int64_t s, int64_t col) const {
         return ld_int(idx->dtype, idx->data, s * idx->stride[0] + col * idx->stride[1]);
+    }
+    int64_t cslot(int64_t s) const {
+        return cidx ? ld_int(cidx->dtype, cidx->data, offlin(cidx, s)) : s;
     }
     int64_t na(int64_t s) const {
         return accepted ? ld_int(accepted->dtype, accepted->data, offlin(accepted, s)) : 1;
@@ -127,13 +123,23 @@ struct Gdp {
         return slot * state->stride[0] + h * state->stride[1] + e * state->stride[2] +
                d * state->stride[3];
     }
+    /* Optional fused [a | b] linear projection: row h for a, rows H + h * n + j for b. */
+    float dot_ab(int64_t t, int64_t row) const {
+        float acc = 0.0f;
+        const int64_t xb = t * in_x_rs, wb = row * ab_w_rs;
+        for (int64_t d = 0; d < K_in; ++d)
+            acc += ldt(in_x, xb + d * in_x_cs) * ldt(ab_w, wb + d * ab_w_cs);
+        return round_dt(in_x->dtype, acc);
+    }
     /* The token's log decay (fp32, as ML5/gdp.py:672-681 computes it) and its betas. */
     float decay(int64_t t, int64_t h) const {
-        const float x = ldt(a.t, a.at(t, h)) + ldt(dtb, h * laststride(dtb));
+        const float av = in_x ? dot_ab(t, h) : ldt(a.t, a.at(t, h));
+        const float x = av + ldt(dtb, h * laststride(dtb));
         return -ref_exp(ldt(alog, h * laststride(alog))) * act_softplus(x, 20.0f);
     }
     float beta(int64_t t, int64_t h, int64_t j) const {
-        return act_sigmoid(ldt(b.t, b.at(t, h * n + j)));
+        const float bv = in_x ? dot_ab(t, H + h * n + j) : ldt(b.t, b.at(t, h * n + j));
+        return act_sigmoid(bv);
     }
     /* q^ . scale and k^_j, normalised in fp32 with eps inside the root (gdp.md §4). */
     void load_q(int64_t t, int64_t h, float* dst) const {
@@ -157,9 +163,54 @@ struct Gdp {
     void load_v(int64_t t, int64_t h, int64_t j, float* dst) const {
         for (int64_t e = 0; e < V; ++e) dst[e] = ldt(v.t, v.at(t, (h * n + j) * V + e));
     }
-    /* Under `anchor`: the scratch slot (column width / 2) and element i of head h's block in it. */
-    int64_t scratch(int64_t s) const { return slot(s, width / 2); }
-    int64_t fat(int64_t scr, int64_t h, int64_t i) const { return soff(scr, h, i / K, i % K); }
+    void norm_vec(const float* src, int64_t len, float mult, float* dst) const {
+        float ss = 0;
+        for (int64_t d = 0; d < len; ++d) ss += src[d] * src[d];
+        const float r = mult / std::sqrt(ss + eps);
+        for (int64_t d = 0; d < len; ++d) dst[d] = src[d] * r;
+    }
+    /* Fused 4-tap causal depthwise conv + SiLU (ref_ple.cpp ple_conv at width 4, dilation 1). */
+    void conv_range(int64_t s, int64_t b0, int64_t e0, const Rows& src, int64_t col0, int64_t ch0,
+                    int64_t nch, float* dst) const {
+        const int64_t sl = cslot(s), slen = e0 - b0;
+        const bool wrm = warm(s);
+        const int64_t off = accepted ? na(s) - 1 : 0;
+        for (int64_t c = 0; c < nch; ++c) {
+            const int64_t ch = ch0 + c;
+            const int64_t base = sl * cs_slot + ch * cs_ch;
+            float h0 = wrm ? ldt(cstate, base + (off + 0) * cs_t) : 0.0f;
+            float h1 = wrm ? ldt(cstate, base + (off + 1) * cs_t) : 0.0f;
+            float h2 = wrm ? ldt(cstate, base + (off + 2) * cs_t) : 0.0f;
+            const float k1 = h1, k2 = h2;
+            const float w0 = ldt(cw, ch * cw_row + 0 * cw_col);
+            const float w1 = ldt(cw, ch * cw_row + 1 * cw_col);
+            const float w2 = ldt(cw, ch * cw_row + 2 * cw_col);
+            const float w3 = ldt(cw, ch * cw_row + 3 * cw_col);
+            for (int64_t ti = 0; ti < slen; ++ti) {
+                const float x3 = ldt(src.t, src.at(b0 + ti, col0 + c));
+                const float acc = h0 * w0 + h1 * w1 + h2 * w2 + x3 * w3;
+                dst[ti * nch + c] = round_dt(src.t->dtype, act_silu(acc));
+                h0 = h1; h1 = h2; h2 = x3;
+            }
+            if (accepted) {
+                stt(cstate, base + 0 * cs_t, k1);
+                stt(cstate, base + 1 * cs_t, k2);
+                for (int64_t ti = 0; ti < slen && 2 + ti < cslen; ++ti)
+                    stt(cstate, base + (2 + ti) * cs_t, ldt(src.t, src.at(b0 + ti, col0 + c)));
+            } else {
+                stt(cstate, base + 0 * cs_t, h0);
+                stt(cstate, base + 1 * cs_t, h1);
+                stt(cstate, base + 2 * cs_t, h2);
+            }
+        }
+    }
+    void conv_head(int64_t s, int64_t h, int64_t b0, int64_t e0, float* qc, float* kc,
+                   float* vc) const {
+        const int64_t qd = H * K, kd = H * n * K;
+        conv_range(s, b0, e0, q, h * K, h * K, K, qc);
+        conv_range(s, b0, e0, k, h * n * K, qd + h * n * K, n * K, kc);
+        conv_range(s, b0, e0, v, h * n * V, qd + kd + h * n * V, n * V, vc);
+    }
 };
 
 /* Operands: q k v a b A_log dt_bias state state_idx cu [num_accepted] [has_init] o. The chunked
@@ -167,8 +218,15 @@ struct Gdp {
 int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
     const int n_opd = acc_at < 0 ? 12 : 13;
     if (!a || a->n_t < n_opd) return RAD_E_INVAL;
-    for (int i = 0; i < 10; ++i)
+    const RadTensor* in_x = (acc_at >= 0 && a->n_t > 16) ? rad_arg_in(a, 16) : nullptr;
+    const RadTensor* ab_w = (acc_at >= 0 && a->n_t > 17) ? rad_arg_in(a, 17) : nullptr;
+    if (in_x || ab_w) {
+        if (!in_x || !ab_w) return RAD_E_INVAL;
+    }
+    for (int i = 0; i < 10; ++i) {
+        if (in_x && (i == 3 || i == 4)) continue;
         if (!rad_arg_in(a, i)) return RAD_E_INVAL;
+    }
     const int init_at = acc_at < 0 ? 10 : 11, out_at = n_opd - 1;
     if (!a->t[out_at].data) return RAD_E_INVAL;
     g->H = p_int(a, "heads", 0);
@@ -177,6 +235,7 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
     g->n = p_int(a, "householder", 0);
     g->scale = p_f32(a, "scale", 1.0f);
     g->eps = p_f32(a, "l2_eps", 1e-6f);
+    g->norm_eps = p_f32(a, "norm_eps", 1e-5f);
     if (g->H < 1 || g->K < 1 || g->K > GDP_MAX_DIM || g->V < 1 || g->V > GDP_MAX_DIM ||
         g->n < 1 || g->n > GDP_MAX_N || !std::isfinite(g->scale) || !std::isfinite(g->eps) ||
         g->eps <= 0)
@@ -188,10 +247,23 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
     if (g->T < 1) return RAD_E_SHAPE;
     const int64_t H = g->H, K = g->K, V = g->V, n = g->n, T = g->T;
     if (!rows_of_width(a->t[0], T, H * K, &g->q) || !rows_of_width(a->t[1], T, H * n * K, &g->k) ||
-        !rows_of_width(a->t[2], T, H * n * V, &g->v) || !rows_of_width(a->t[3], T, H, &g->a) ||
-        !rows_of_width(a->t[4], T, H * n, &g->b) ||
+        !rows_of_width(a->t[2], T, H * n * V, &g->v) ||
+        (!in_x && (!rows_of_width(a->t[3], T, H, &g->a) || !rows_of_width(a->t[4], T, H * n, &g->b))) ||
         !rows_of_width(a->t[out_at], T, H * V, &g->o))
         return RAD_E_SHAPE;
+    if (in_x) {
+        if (in_x->rank != 2 || in_x->shape[0] != T || in_x->shape[1] < 1) return RAD_E_SHAPE;
+        const int64_t K_in = in_x->shape[1];
+        if (ab_w->rank != 2 || ab_w->shape[0] != H + H * n || ab_w->shape[1] != K_in)
+            return RAD_E_SHAPE;
+        g->in_x = in_x;
+        g->ab_w = ab_w;
+        g->K_in = K_in;
+        g->in_x_rs = in_x->stride[0];
+        g->in_x_cs = in_x->stride[1];
+        g->ab_w_rs = ab_w->stride[0];
+        g->ab_w_cs = ab_w->stride[1];
+    }
     g->alog = &a->t[5];
     g->dtb = &a->t[6];
     g->state = &a->t[7];
@@ -211,50 +283,207 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
         return RAD_E_SHAPE;
     g->width = idx.shape[1];
     g->slots = st.shape[0];
-    const char* form = p_str(a, "state_form", "per_candidate");
-    g->anchor = !std::strcmp(form, "anchor");
-    if (!g->anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
-    if (g->anchor) {
-        g->groups = rad_gdp_anchor_groups(V);
-        g->gstr = rad_gdp_anchor_gstr(K, n);
-        g->fstr = rad_gdp_anchor_fstr(K, V, n);
-        g->tmax = rad_gdp_anchor_tmax(K, V, n);
-        if (g->tmax < 1 || g->width < 2) return RAD_E_SHAPE;
+    const RadTensor* cw = (acc_at >= 0 && a->n_t > 13) ? rad_arg_in(a, 13) : nullptr;
+    const RadTensor* cs = (acc_at >= 0 && a->n_t > 14) ? rad_arg_in(a, 14) : nullptr;
+    const RadTensor* cidx = (acc_at >= 0 && a->n_t > 15) ? rad_arg_in(a, 15) : nullptr;
+    if (cw || cs || cidx) {
+        if (!cw || !cs) return RAD_E_INVAL;
+        const int64_t conv_dim = H * K + H * n * K + H * n * V;
+        if (cw->rank != 2 || cw->shape[0] < conv_dim || cw->shape[1] != 4) return RAD_E_SHAPE;
+        if (cs->rank != 3 || cs->shape[1] < conv_dim || cs->shape[2] < 3) return RAD_E_SHAPE;
+        if (cidx && (cidx->dtype != RAD_I32 || numel(cidx) < g->N)) return RAD_E_SHAPE;
+        g->cw = cw;
+        g->cstate = cs;
+        g->cidx = cidx;
+        g->cw_row = cw->stride[0];
+        g->cw_col = cw->stride[1];
+        g->cs_slot = cs->stride[0];
+        g->cs_ch = cs->stride[1];
+        g->cs_t = cs->stride[2];
+        g->cslots = cs->shape[0];
+        g->cslen = cs->shape[2];
+    }
+    const RadTensor* zg = (acc_at >= 0 && a->n_t > 18) ? rad_arg_in(a, 18) : nullptr;
+    const RadTensor* gw = (acc_at >= 0 && a->n_t > 19) ? rad_arg_in(a, 19) : nullptr;
+    const RadTensor* oq = (acc_at >= 0 && a->n_t > 20) ? rad_arg_in(a, 20) : nullptr;
+    const RadTensor* os = (acc_at >= 0 && a->n_t > 21) ? rad_arg_in(a, 21) : nullptr;
+    if (zg || gw) {
+        if (!zg || !gw) return RAD_E_INVAL;
+        if (!std::isfinite(g->norm_eps) || g->norm_eps <= 0) return RAD_E_SHAPE;
+        if (!rows_of_width(*zg, T, H * V, &g->z_gate) || numel(gw) != H * V) return RAD_E_SHAPE;
+        g->o_norm_w = gw;
+    }
+    if (oq || os) {
+        if (!oq || !os || !g->o_norm_w) return RAD_E_INVAL;
+        if (oq->dtype != RAD_I8) return RAD_E_DTYPE;
+        if ((H * V) % 128 != 0) return RAD_E_SHAPE;
+        if (!rows_of_width(*oq, T, H * V, &g->o_q) ||
+            !rows_of_width(*os, T, (H * V) / 128, &g->o_scale))
+            return RAD_E_SHAPE;
     }
     /* Every address before any write, so a malformed batch leaves no half-committed state. */
-    const int64_t most = g->anchor ? g->tmax : g->width;
     for (int64_t s = 0; s < g->N; ++s) {
         const int64_t b0 = g->begin(s), e0 = g->end(s), na = g->na(s);
-        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 || na > most || (verify && e0 - b0 > most))
+        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 || na > g->width ||
+            (verify && e0 - b0 > g->width))
             return RAD_E_SHAPE;
         for (int64_t j = 0; j < g->width; ++j)
             if (g->slot(s, j) >= g->slots) return RAD_E_SHAPE;
-        if (!g->anchor) continue;
-        const int64_t read = g->slot(s, 0), scr = g->scratch(s);
-        if (read >= 0 && (scr < 0 || scr == read)) return RAD_E_SHAPE;
-        /* A verify replays the last window's accepted prefix: each group's count must be a whole
-         * number of records the block holds, and cover num_accepted when it is not zero. */
-        if (verify && read >= 0 && g->warm(s))
-            for (int64_t h = 0; h < H; ++h)
-                for (int64_t gi = 0; gi < g->groups; ++gi) {
-                    const float c = ldt(g->state, g->fat(scr, h, gi));
-                    if (!std::isfinite(c) || c < 0 || c > (float)g->tmax || c != std::floor(c) ||
-                        (c > 0 && na > c))
-                        return RAD_E_SHAPE;
-                }
+        if (g->cw) {
+            if (g->cslot(s) >= g->cslots) return RAD_E_SHAPE;
+            const int64_t off = g->accepted ? na - 1 : 0;
+            if (off < 0 || off + 3 > g->cslen) return RAD_E_SHAPE;
+            if (g->accepted && e0 > b0 && 2 + (e0 - b0) > g->cslen) return RAD_E_SHAPE;
+        }
     }
     return RAD_OK;
-}
-
-/* Under `anchor`, head h's record count in the scratch slot, every group's copy. */
-void set_count(const Gdp& g, int64_t scr, int64_t h, float c) {
-    if (scr < 0) return;
-    for (int64_t gi = 0; gi < g.groups; ++gi) stt(g.state, g.fat(scr, h, gi), c);
 }
 
 void zero_rows(const Gdp& g, int64_t h, int64_t b0, int64_t e0) {
     for (int64_t t = b0; t < e0; ++t)
         for (int64_t e = 0; e < g.V; ++e) stt(g.o.t, g.o.at(t, h * g.V + e), 0.0f);
+}
+
+/* Store one head's output row, optionally fusing Mamba-2 gated RMSNorm (ref_gdp_gate_norm_had_quant_i8g). */
+void store_o(const Gdp& g, int64_t t, int64_t h, const float* raw) {
+    const int64_t V = g.V;
+    if (!g.o_norm_w) {
+        for (int64_t e = 0; e < V; ++e) stt(g.o.t, g.o.at(t, h * V + e), raw[e]);
+        return;
+    }
+    float u[GDP_MAX_DIM];
+    float ss2 = 0.0f;
+    for (int64_t e = 0; e < V; ++e) {
+        const float ov = round_dt(g.o.t->dtype, raw[e]);
+        const float zv = ldt(g.z_gate.t, g.z_gate.at(t, h * V + e));
+        const float uv = (zv * act_sigmoid(zv)) * ov;
+        u[e] = uv;
+        ss2 += uv * uv;
+    }
+    const float rs = 1.0f / std::sqrt(ss2 / (float)V + g.norm_eps);
+    const int64_t ws = laststride(g.o_norm_w);
+    for (int64_t e = 0; e < V; ++e)
+        stt(g.o.t, g.o.at(t, h * V + e), u[e] * rs * ldt(g.o_norm_w, (h * V + e) * ws));
+}
+
+void quant_o_had_i8g(const Gdp& g) {
+    const int64_t zd = g.H * g.V, ngrp = zd / 128;
+#pragma omp parallel for schedule(static)
+    for (int64_t s = 0; s < g.N; ++s) {
+        const int64_t b0 = g.begin(s), e0 = g.end(s);
+        float buf[128];
+        for (int64_t t = b0; t < e0; ++t) {
+            for (int64_t gi = 0; gi < ngrp; ++gi) {
+                const int64_t c0 = gi * 128;
+                for (int64_t i = 0; i < 128; ++i) buf[i] = ldt(g.o.t, g.o.at(t, c0 + i));
+                fwht(buf, 128);
+                const float sc = q8_group([&](int64_t i) { return buf[i]; }, 128, 127.0f,
+                                          g.o_q.t, g.o_q.at(t, c0), g.o_q.es);
+                stt(g.o_scale.t, g.o_scale.at(t, gi), sc);
+            }
+        }
+    }
+}
+
+/* The anchor form (state_form "anchor"), one (sequence, head). Column 0 names the committed state,
+ * the state before this step's tokens; column 3 names the factor block, which holds one record a
+ * token: [g | for each step j: k^_j (K), v_j (V), beta_j]. A record is a token's whole update, so
+ * the next step replays the first num_accepted records onto the anchor, then runs its own tokens.
+ * A fresh slot's records are zero, and a zero record replays as the identity. */
+int64_t rec_len(const Gdp& g) { return 1 + g.n * (g.K + g.V + 1); }
+int64_t rec_tmax(const Gdp& g) { return g.V * g.K / rec_len(g); }
+
+float rec_get(const Gdp& g, int64_t slot, int64_t h, int64_t p) {
+    return ldt(g.state, g.soff(slot, h, p / g.K, p % g.K));
+}
+void rec_put(const Gdp& g, int64_t slot, int64_t h, int64_t p, float x) {
+    stt(g.state, g.soff(slot, h, p / g.K, p % g.K), x);
+}
+
+void anchor_head(const Gdp& g, int64_t s, int64_t h) {
+    const int64_t K = g.K, V = g.V, n = g.n, R = rec_len(g);
+    const int64_t b0 = g.begin(s), e0 = g.end(s);
+    const int64_t anc = g.slot(s, 0), fac = g.slot(s, 3);
+    if (anc < 0 || fac < 0 || (g.cw && g.cslot(s) < 0)) {
+        zero_rows(g, h, b0, e0);
+        return;
+    }
+    const int64_t slen = e0 - b0;
+    const int64_t cextra = g.cw ? slen * (K + n * K + n * V) : 0;
+    float* S = ws_get((size_t)(V * K + 2 * K + V + cextra));
+    float *qn = S + V * K, *kn = qn + K, *vv = kn + K;
+    float *qc = g.cw ? vv + V : nullptr;
+    float *kc = g.cw ? qc + slen * K : nullptr;
+    float *vc = g.cw ? kc + slen * n * K : nullptr;
+    if (g.cw) g.conv_head(s, h, b0, e0, qc, kc, vc);
+    const bool warm = g.warm(s);
+    for (int64_t e = 0; e < V; ++e)
+        for (int64_t d = 0; d < K; ++d)
+            S[e * K + d] = warm ? ldt(g.state, g.soff(anc, h, e, d)) : 0.0f;
+    /* Replay the previous step's accepted records. A cold slot starts from zero and replays nothing. */
+    if (warm) {
+        for (int64_t i = 0; i < g.na(s); ++i) {
+            const int64_t base = i * R;
+            const float alpha = ref_exp(rec_get(g, fac, h, base));
+            for (int64_t k = 0; k < V * K; ++k) S[k] *= alpha;
+            for (int64_t j = 0; j < n; ++j) {
+                const int64_t kb = base + 1 + j * (K + V + 1);
+                for (int64_t d = 0; d < K; ++d) kn[d] = rec_get(g, fac, h, kb + d);
+                for (int64_t e = 0; e < V; ++e) vv[e] = rec_get(g, fac, h, kb + K + e);
+                const float bt = rec_get(g, fac, h, kb + K + V);
+                for (int64_t e = 0; e < V; ++e) {
+                    float* row = S + e * K;
+                    float pred = 0;
+                    for (int64_t d = 0; d < K; ++d) pred += row[d] * kn[d];
+                    const float u = bt * (vv[e] - pred);
+                    for (int64_t d = 0; d < K; ++d) row[d] += u * kn[d];
+                }
+            }
+        }
+    }
+    /* The committed state is the state before this step's first token; the replay is done, so the
+     * anchor can be overwritten. */
+    for (int64_t e = 0; e < V; ++e)
+        for (int64_t d = 0; d < K; ++d) stt(g.state, g.soff(anc, h, e, d), S[e * K + d]);
+    for (int64_t t = b0; t < e0; ++t) {
+        const int64_t ti = t - b0;
+        const int64_t base = ti * R;
+        const float decay = g.decay(t, h);
+        const float alpha = ref_exp(decay);
+        rec_put(g, fac, h, base, decay);
+        for (int64_t i = 0; i < V * K; ++i) S[i] *= alpha;
+        for (int64_t j = 0; j < n; ++j) {
+            if (kc) {
+                g.norm_vec(kc + (ti * n + j) * K, K, 1.0f, kn);
+                std::memcpy(vv, vc + (ti * n + j) * V, (size_t)V * sizeof(float));
+            } else {
+                g.load_k(t, h, j, kn);
+                g.load_v(t, h, j, vv);
+            }
+            const float bt = g.beta(t, h, j);
+            const int64_t kb = base + 1 + j * (K + V + 1);
+            for (int64_t d = 0; d < K; ++d) rec_put(g, fac, h, kb + d, kn[d]);
+            for (int64_t e = 0; e < V; ++e) rec_put(g, fac, h, kb + K + e, vv[e]);
+            rec_put(g, fac, h, kb + K + V, bt);
+            for (int64_t e = 0; e < V; ++e) {
+                float* row = S + e * K;
+                float pred = 0;
+                for (int64_t d = 0; d < K; ++d) pred += row[d] * kn[d];
+                const float u = bt * (vv[e] - pred);
+                for (int64_t d = 0; d < K; ++d) row[d] += u * kn[d];
+            }
+        }
+        if (qc) g.norm_vec(qc + ti * K, K, g.scale, qn);
+        else g.load_q(t, h, qn);
+        float raw[GDP_MAX_DIM];
+        for (int64_t e = 0; e < V; ++e) {
+            const float* row = S + e * K;
+            float acc = 0;
+            for (int64_t d = 0; d < K; ++d) acc += row[d] * qn[d];
+            raw[e] = acc;
+        }
+        store_o(g, t, h, raw);
+    }
 }
 
 }  // namespace
@@ -263,93 +492,78 @@ int ref_gdp_update(const RadArgs* a, RadStream) {
     const char* mode = p_str(a, "mode", "");
     const bool verify = !std::strcmp(mode, "verify");
     if (!verify && std::strcmp(mode, "prefill")) return RAD_E_INVAL;
+    const char* form = p_str(a, "state_form", "per_candidate");
+    const bool anchor = verify && !std::strcmp(form, "anchor");
+    if (verify && !anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
     Gdp g;
     const int rc = gdp_parse(a, 10, verify, &g);
     if (rc != RAD_OK) return rc;
+    /* The anchor needs the committed column and the factor column, and every window's records
+     * and replay must fit in one factor block. Checked before any write. */
+    if (anchor) {
+        if (g.width < 4 || rec_tmax(g) < 1) return RAD_E_SHAPE;
+        for (int64_t s = 0; s < g.N; ++s)
+            if (g.end(s) - g.begin(s) > rec_tmax(g) || g.na(s) > rec_tmax(g)) return RAD_E_SHAPE;
+    }
     const int64_t H = g.H, K = g.K, V = g.V, n = g.n;
 #pragma omp parallel for schedule(static)
     for (int64_t sh = 0; sh < g.N * H; ++sh) {
         const int64_t s = sh / H, h = sh % H;
         const int64_t b0 = g.begin(s), e0 = g.end(s);
         if (b0 == e0) continue;
-        const int64_t read = g.slot(s, verify && !g.anchor ? g.na(s) - 1 : 0);
-        if (read < 0) {
+        if (anchor) {
+            anchor_head(g, s, h);
+            continue;
+        }
+        const int64_t read = g.slot(s, verify ? g.na(s) - 1 : 0);
+        if (read < 0 || (g.cw && g.cslot(s) < 0)) {
             zero_rows(g, h, b0, e0);
             continue;
         }
-        float* S = ws_get((size_t)(V * K + 2 * K + V));
+        const int64_t slen = e0 - b0;
+        const int64_t cextra = g.cw ? slen * (K + n * K + n * V) : 0;
+        float* S = ws_get((size_t)(V * K + 2 * K + V + cextra));
         float *qn = S + V * K, *kn = qn + K, *vv = kn + K;
+        float *qc = g.cw ? vv + V : nullptr;
+        float *kc = g.cw ? qc + slen * K : nullptr;
+        float *vc = g.cw ? kc + slen * n * K : nullptr;
+        if (g.cw) g.conv_head(s, h, b0, e0, qc, kc, vc);
         const bool warm = g.warm(s);
         for (int64_t e = 0; e < V; ++e)
             for (int64_t d = 0; d < K; ++d)
                 S[e * K + d] = warm ? ldt(g.state, g.soff(read, h, e, d)) : 0.0f;
-        /* One Householder step over the rows [e_lo, e_hi): S += beta (v - S k^) k^T. Shared by
-         * the token loop and the anchor replay, so a replayed token is the step that ran it. */
-        auto delta = [&](const float* key, float bt, const float* val, int64_t e_lo, int64_t e_hi) {
-            for (int64_t e = e_lo; e < e_hi; ++e) {
-                float* row = S + e * K;
-                float pred = 0;
-                for (int64_t d = 0; d < K; ++d) pred += row[d] * key[d];
-                const float u = bt * (val[e] - pred);
-                for (int64_t d = 0; d < K; ++d) row[d] += u * key[d];
-            }
-        };
-        const int64_t scr = g.anchor ? g.scratch(s) : -1;
-        if (g.anchor && verify) {
-            /* The last window's accepted prefix onto the committed state, each 32-row group from
-             * its own copy of the record (abi/rad_gdp_anchor.h), then published at column 0. */
-            const int64_t replay = warm ? (int64_t)ldt(g.state, g.fat(scr, h, 0)) : 0;
-            for (int64_t r = 0; r < (replay ? g.na(s) : 0); ++r) {
-                const int64_t f = RAD_GDP_ANCHOR_REC0 + r * g.fstr;
-                for (int64_t gi = 0; gi < g.groups; ++gi) {
-                    const int64_t gb = f + gi * g.gstr, e_lo = 32 * gi;
-                    const int64_t e_hi = std::min<int64_t>(V, e_lo + 32);
-                    const float alpha = ldt(g.state, g.fat(scr, h, gb));
-                    for (int64_t i = e_lo * K; i < e_hi * K; ++i) S[i] *= alpha;
-                    for (int64_t j = 0; j < n; ++j) {
-                        for (int64_t d = 0; d < K; ++d)
-                            kn[d] = ldt(g.state, g.fat(scr, h, gb + RAD_GDP_ANCHOR_HDR + j * K + d));
-                        for (int64_t e = e_lo; e < e_hi; ++e)
-                            vv[e] = ldt(g.state, g.fat(scr, h, f + g.groups * g.gstr + j * V + e));
-                        delta(kn, ldt(g.state, g.fat(scr, h, gb + 1 + j)), vv, e_lo, e_hi);
-                    }
-                }
-            }
-            for (int64_t e = 0; e < V; ++e)
-                for (int64_t d = 0; d < K; ++d) stt(g.state, g.soff(read, h, e, d), S[e * K + d]);
-        }
         for (int64_t t = b0; t < e0; ++t) {
+            const int64_t ti = t - b0;
             const float alpha = ref_exp(g.decay(t, h));
             for (int64_t i = 0; i < V * K; ++i) S[i] *= alpha;
-            const int64_t f = RAD_GDP_ANCHOR_REC0 + (t - b0) * g.fstr;
-            const bool record = g.anchor && verify;
-            if (record)
-                for (int64_t gi = 0; gi < g.groups; ++gi)
-                    stt(g.state, g.fat(scr, h, f + gi * g.gstr), alpha);
             for (int64_t j = 0; j < n; ++j) {
-                g.load_k(t, h, j, kn);
-                g.load_v(t, h, j, vv);
-                const float bt = g.beta(t, h, j);
-                if (record) {
-                    for (int64_t gi = 0; gi < g.groups; ++gi) {
-                        const int64_t gb = f + gi * g.gstr;
-                        stt(g.state, g.fat(scr, h, gb + 1 + j), bt);
-                        for (int64_t d = 0; d < K; ++d)
-                            stt(g.state, g.fat(scr, h, gb + RAD_GDP_ANCHOR_HDR + j * K + d), kn[d]);
-                    }
-                    for (int64_t e = 0; e < V; ++e)
-                        stt(g.state, g.fat(scr, h, f + g.groups * g.gstr + j * V + e), vv[e]);
+                if (kc) {
+                    g.norm_vec(kc + (ti * n + j) * K, K, 1.0f, kn);
+                    std::memcpy(vv, vc + (ti * n + j) * V, (size_t)V * sizeof(float));
+                } else {
+                    g.load_k(t, h, j, kn);
+                    g.load_v(t, h, j, vv);
                 }
-                delta(kn, bt, vv, 0, V);
+                const float bt = g.beta(t, h, j);
+                for (int64_t e = 0; e < V; ++e) {
+                    float* row = S + e * K;
+                    float pred = 0;
+                    for (int64_t d = 0; d < K; ++d) pred += row[d] * kn[d];
+                    const float u = bt * (vv[e] - pred);
+                    for (int64_t d = 0; d < K; ++d) row[d] += u * kn[d];
+                }
             }
-            g.load_q(t, h, qn);
+            if (qc) g.norm_vec(qc + ti * K, K, g.scale, qn);
+            else g.load_q(t, h, qn);
+            float raw[GDP_MAX_DIM];
             for (int64_t e = 0; e < V; ++e) {
                 const float* row = S + e * K;
                 float acc = 0;
                 for (int64_t d = 0; d < K; ++d) acc += row[d] * qn[d];
-                stt(g.o.t, g.o.at(t, h * V + e), acc);
+                raw[e] = acc;
             }
-            if ((verify && !g.anchor) || (!verify && t + 1 == e0)) {
+            store_o(g, t, h, raw);
+            if (verify || t + 1 == e0) {
                 const int64_t write = g.slot(s, verify ? t - b0 : 0);
                 if (write >= 0)
                     for (int64_t e = 0; e < V; ++e)
@@ -357,8 +571,8 @@ int ref_gdp_update(const RadArgs* a, RadStream) {
                             stt(g.state, g.soff(write, h, e, d), S[e * K + d]);
             }
         }
-        if (g.anchor) set_count(g, scr, h, verify ? (float)(e0 - b0) : 0.0f);
     }
+    if (g.o_q.t) quant_o_had_i8g(g);
     return RAD_OK;
 }
 
@@ -452,73 +666,6 @@ int ref_gdp_chunk(const RadArgs* a, RadStream) {
         }
         for (int64_t e = 0; e < V; ++e)
             for (int64_t d = 0; d < K; ++d) stt(g.state, g.soff(slot, h, e, d), S[e * K + d]);
-        if (g.anchor) set_count(g, g.scratch(s), h, 0.0f);
-    }
-    return RAD_OK;
-}
-
-/* ------------------------------------------------------------------ gdp_o_norm */
-/* The GDP mixer's output gate (spec gdp.md §5; Mistral's RMSNormGated over groups of head_v with
- * norm_before_gate False, the mamba_ssm rmsnorm_fn it calls): per row t and head h, in f32 from the
- * bf16 inputs,
- *
- *     x_i = o[t, h, i] * silu(z[t, h, i])          silu(z) = z * sigmoid(z)
- *     y_i = round( x_i * (1 / sqrt(mean_i x_i^2 + eps)) * w[h * head_v + i] )
- *
- * one rounding to y's dtype, where the act_mul -> rmsnorm -> mul_weight chain it replaces rounds
- * four times. The gain is per element across all heads ([heads * head_v], used raw). z may be a
- * column slice of a wider row (the gate part of the fused input GEMM's output). */
-/* gdp_o_norm's arithmetic, shared with libavx and libr4d to the bit (docs/OPS.md):
- *   x_i  = o_i * silu(z_i), silu on rad_pexpf (abi/rad_pexp.h), not the double exp, so the card
- *          computes it at f32 rate and still agrees on every bit
- *   ss   = sum x_i^2 over the head in a lane order: chunk c = columns 8c .. 8c + 7 (cut at V) is
- *          lane c, summed in column order from 0; the P lanes (P the power of two covering the
- *          chunks) then combine as an xor butterfly, offsets P / 2 down to 1, whose lane 0 is ss
- *   y_i  = round((x_i * s) * w_i), s = 1 / sqrt(ss / V + eps) */
-static float gdp_o_ss(const float* x, int64_t V) {
-    enum { kLanes = 128 };   /* V <= 1024 */
-    float p[kLanes];
-    const int64_t chunks = (V + 7) / 8;
-    int64_t P = 1;
-    while (P < chunks) P *= 2;
-    for (int64_t c = 0; c < P; ++c) {
-        float acc = 0.0f;
-        for (int64_t i = 8 * c; i < 8 * c + 8 && i < V; ++i) {
-            const float sq = x[i] * x[i];
-            acc = acc + sq;
-        }
-        p[c] = acc;
-    }
-    for (int64_t off = P / 2; off >= 1; off /= 2) {
-        float q[kLanes];
-        for (int64_t j = 0; j < P; ++j) q[j] = p[j] + p[j ^ off];
-        for (int64_t j = 0; j < P; ++j) p[j] = q[j];
-    }
-    return p[0];
-}
-
-int ref_gdp_o_norm(const RadArgs* a, RadStream) {
-    if (!have(a, 4)) return RAD_E_INVAL;
-    const RadTensor *z = &a->t[0], *o = &a->t[1], *w = &a->t[2], *y = &a->t[3];
-    const int64_t H = p_int(a, "heads", 0), V = p_int(a, "head_v", 0), n = H * V;
-    const float eps = p_f32(a, "eps", 1e-5f);
-    enum { kMaxV = 1024 };   /* a head's row lives in a stack frame */
-    if (H <= 0 || V <= 0) return RAD_E_SHAPE;
-    if (V > kMaxV) return RAD_E_UNSUPPORTED;
-    const int64_t M = band_rows(numel(y) / n, p_int(a, "M", 0));
-    if (M <= 0 || numel(o) < M * n || numel(z) < M * n || numel(w) < n) return RAD_E_SHAPE;
-    const int64_t zs = laststride(z), os = laststride(o), ys = laststride(y), ws = laststride(w);
-
-    REF_PAR_FOR(M * n)
-    for (int64_t rh = 0; rh < M * H; ++rh) {
-        const int64_t r = rh / H, h = rh % H;
-        const int64_t zb = rowoff(z, r, n) + h * V * zs, ob = rowoff(o, r, n) + h * V * os;
-        const int64_t yb = rowoff(y, r, n) + h * V * ys;
-        float x[kMaxV];
-        for (int64_t i = 0; i < V; ++i) x[i] = ldt(o, ob + i * os) * rad_psilu(ldt(z, zb + i * zs));
-        const float sc = 1.0f / std::sqrt(gdp_o_ss(x, V) / (float)V + eps);
-        for (int64_t i = 0; i < V; ++i)
-            stt(y, yb + i * ys, x[i] * sc * ldt(w, (h * V + i) * ws));
     }
     return RAD_OK;
 }

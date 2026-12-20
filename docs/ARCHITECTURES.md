@@ -1,6 +1,6 @@
 # Supported Architectures
 
-Radiance loads architecture `.so` plugins from `$RADIANCE_HOME/architectures/` (current ABI: **51**). Every plugin is selected by `(arch_id, quant_descriptor)` from the container or checkpoint metadata.
+Radiance loads architecture `.so` plugins from `$RADIANCE_HOME/architectures/` (current ABI: **52**). Every plugin is selected by `(arch_id, quant_descriptor)` from the container or checkpoint metadata.
 
 Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers are refused at startup (`linear_retired` in `arch/common/rad_linear.h`). Serve BF16, IQ8R, IQR-V4, EXL3-V3, W4A8 or GGUF containers instead.
 
@@ -10,7 +10,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 
 | Plugin | Arch ID(s) | Models & Highlights |
 |---|---|---|
-| `arch/qwen35_bf16`, `qwen35_fp8` | `qwen35`, `qwen35moe` | Qwen3.5 / 3.8 dense (27B etc.) & Qwen3.5 / 3.6 MoE (35B-A3B), hybrid GDN + full attention, M-RoPE vision/video, DFlash2 / MTP drafter, control vectors (`qwen35_fp8` claims both `fp8_e4m3` and `w8a8_fwht128`) |
+| `arch/qwen35_bf16`, `qwen35_fp8` | `qwen35`, `qwen35moe` | Qwen3.5 / 3.8 dense (27B etc.) & Qwen3.5 / 3.6 MoE (35B-A3B), hybrid GDN + full attention, M-RoPE vision/video, DFlash2 / MTP drafter, control vectors, Matilda Quokka 1 (`quokka`: an f32 relay between two layers) (`qwen35_fp8` claims both `fp8_e4m3` and `w8a8_fwht128`) |
 | `arch/qwen4exp_fp8` | `qwen4exp`, `qwen4_moe` | Qwen3.8-Flash-Next MoE and Qwen4-35B-A3B (the same architecture at hidden 2048, 40 layers, 256 experts; `model_type: qwen4_moe` maps to `qwen4exp`; QSA on 4-token pages at 4, 6, 8 and 12 queries a KV head, so any of TP1/2/4; see [`docs/QWEN4-35B.md`](QWEN4-35B.md)), QSA sparse attention ([`docs/QSA.md`](QSA.md)), IQR-V4 / W4-W6 / int8 / GGUF experts, PLE n-gram table, vision, DFlash2 / MTP drafter |
 | `qwen35_exl3` (out-of-tree) | `qwen35`, `qwen35moe` (`exl3i`) | Qwen3.5 dense & MoE with EXL3-V3 trellis linears (`mad` codebook, `exl3i`, RDNA4), MTP, vision |
 | `arch/qwen3vl` | `qwen3vl` | Qwen3-VL dense (e.g. 32B W4A8) with DeepStack vision features & M-RoPE |
@@ -22,12 +22,13 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/ernie55` | `ernie55` | Baidu ERNIE-5.5-Flash-Preview, IQ8R / block-FP8 trunk, MXFP4 or IQR-V4 experts, bf16 or i8 DSA latent cache, TP3 EP, DSpark drafter |
 | `arch/gptoss` | `gptoss` | OpenAI GPT-OSS 20B (24L/32E) & 120B (36L/128E), alternating 128-window & full sink GQA 64/8 (`head_dim` 64), YaRN 131K, Harmony reasoning & tools, IQ8R trunk + IQR-V4 experts, TP 1/2/4/8 |
 | `arch/bailing_hybrid*` | `bailing_hybrid` | Ling-3.0-flash / tiny (IQ8R + 5 GGUF variants: `iq4_nl`, `q4_K_M`, `q5_K_M`, `q6_K`, `q8_0`), MLA paged prefill |
-| `arch/mistrallarge5` (port in progress) | `mistrallarge5` | Mistral NemoChonk-Nano-95B-A7B-Preview (native `params.json` release): gated DeltaProduct linear attention (3 Householder steps) + DSA-indexed sparse MQA (1 KV head of 256), shortcut latent MoE (512 experts, top-10, 1 shared), 3-stream wide residual; BF16 trunk as stored + MXFP4 experts copied bit-exact, TP 1/2/4, optional FP8 core KV. Pixtral vision tower and MTP draft head declared; speculation not served yet (see below). NemoChonk-Flash's variant switches are refused by name. Tekken v15 via `tools/tekken_to_hf.py`, `[THINK]` reasoning, `[TOOL_CALLS]` tools, `reasoning_effort` low / high / max (see below) |
+| `arch/mistrallarge5` | `mistrallarge5` | Mistral NemoChonk-Nano-95B-A7B-Preview (native `params.json` release): gated DeltaProduct linear attention (3 Householder steps) + DSA-indexed sparse MQA (1 KV head of 256), shortcut latent MoE (512 experts, top-10, 1 shared), 3-stream wide residual; BF16 trunk as stored + MXFP4 experts copied bit-exact, TP 1/2/4, optional FP8 core KV. Pixtral vision tower and MTP drafter (served; see below). NemoChonk-Flash's variant switches are refused by name. Tekken v15 via `tools/tekken_to_hf.py`, `[THINK]` reasoning, `[TOOL_CALLS]` tools, `reasoning_effort` low / high / max (see below) |
 | `arch/nemotronh` | `nemotronh` | NVIDIA Nemotron-3.5-Bolt-74B-A9B hybrid Mamba/attention/MoE, IQ2_XXS/IQ8R, LiliCorr drafter |
 | `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R |
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
 | `arch/museglimmer`, `museglimmer_ct` | `museglimmer` | Meta Muse Glimmer 30B (BF16, W4A8, IQ8R, IQR-V4), windowed ViT + video, DFlash2 |
-| `arch/llama_fp8`, `llama_dense_fp8` | `llama`, `nanbeige` | LLaMA-family, MiniCPM5-2B, Nanbeige 4.3 33B & 3B (looped `num_loops=2`, BF16, IQ8R, DSpark / DFlash2 drafters) |
+| `arch/llama_fp8`, `llama_dense_fp8` | `llama`, `mistral`, `nanbeige` | LLaMA-family, MiniCPM5-2B, Mistral 7B (a `sliding_window` shorter than the context is refused), Nanbeige 4.3 33B & 3B (looped `num_loops=2`, BF16, IQ8R, DSpark / DFlash2 drafters) |
+| `arch/relicy2k` | `relicy2k` | Relic-Y2K-20B-Chat, sliding and full attention with distinct RoPE bases, BF16 or IQ8R-V4 |
 | `arch/laguna` | `laguna` | Poolside Laguna S 2.1 (118B-A8B): 48 hybrid global/SWA layers, per-head softplus gates, sigmoid top-10 over 256 experts plus a shared expert. BF16 with a GPTQ-calibrated IQR-V4 expert recipe and a DFlash drafter |
 | `arch/spark25_bf16`, `spark25_w8a8` | `spark25` | Spark X2.6 4B (BF16, IQ8R, thinking + tool calls, DSpark drafter, TP 1/2/3/4/8) |
 | `arch/lfm2_bf16`, `lfm3_bf16` | `lfm2`, `lfm3` | LiquidAI LFM2 / LFM2-VL and LFM3-1.7B (BF16 / IQ8R) |
@@ -99,6 +100,7 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/anima` | `/v1/images/*` | Anima (BF16) |
 | `arch/zimage` | `/v1/images/*` | Z-Image-Turbo & Z-Image (BF16 / IQ8R / LoRA, text-to-image, FLUX.1 VAE decoder, 8-step Turbo default) |
 | `arch/esrgan`, `realplksr`, `dat`, `kandinskyimagesr` | `/v1/images/edits` | Image filter upscalers: ESRGAN, RealPLKSR, DAT (BF16) and Kandinsky ImageSR 2.0 (BF16 / IQ8R, multi-scale & creativity levels) |
+| `arch/u2net` | `/v1/images/mask` | U^2-Net and IS-Net subject masks: u2netp, u2net, isnet-general-use and their retrainings (BF16; 320x320, IS-Net 1024x1024) |
 | `arch/seedvr2` | `/v1/images/edits`, `/v1/videos` | SeedVR2 3B one-step restoration of pictures and clips (BF16 / block FP8) |
 | `arch/minimaxh3` | `/v1/videos`, `/v1/images/*` | MiniMax-H3 & FastH3 (int8/W4A8 DiT, stereo audio, optional 2x latent upscaler, ComfyUI node in `integrations/`); MiniMax-H3-Image (int8, text-to-image and up to 16-ref edits, distilled 6-step schedule, 2048x2048 default) |
 | `arch/kandinsky6sr` | `/v1/images/edits`, `/v1/videos` | Kandinsky 6.0 Video SR 2.0 distilled (BF16 restoration: two baked PiFlow steps, NABLA attention, clips & stills) |
@@ -109,6 +111,7 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/fishomni` | `/v1/audio/speech` | Fish Audio drama-3 (int8, 44.1 kHz mono, speaker tags & voice cloning) |
 | `arch/ming3tts` | `/v1/audio/speech` | Ming-3.0-TTS 0.5B (BF16, 44.1 kHz mono, streaming; preset, IP and designed voices, `instructions`, `language`, zero-shot cloning from `references`; long inputs read 24 words a piece) |
 | `arch/minimaxmusic3` | `/v1/audio/speech` | MiniMax-Music3 (BF16, 44.1 kHz stereo songs from lyrics + prompt) |
+| `arch/voxcpm2` | `/v1/audio/speech` | VoxCPM2 (BF16 / IQ8R, 48 kHz mono, streaming; plain TTS, voice design via `instructions`, continuation and isolated reference cloning from `references`) |
 | `arch/hunyuan3d2` | `/generate`, `/send` | Hunyuan3D-2 3D shape generation |
 
 ## Embeddings, Rerankers & ASR
@@ -122,9 +125,47 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/modernbert` | `/v1/embeddings`, `/classify` | ModernBERT encoders and sequence classifiers (BF16) |
 | `arch/qwen3asr_bf16` | `/v1/audio/transcriptions`, `/v1/realtime`, `/v1/audio/align` | Qwen3-ASR 1.7B (BF16, 30 languages, batch & live WebSocket transcription); Qwen3-ForcedAligner-0.6B (word times of a known transcript, 11 languages, clips up to 300 s) |
 
+| `arch/cohereasrv2_bf16` | `/v1/audio/transcriptions`, `/v1/chat/completions` | Cohere Transcribe 2 (BF16, 14 languages, batch transcription with word timestamps). The whole model runs on a card: `attn_dense` at head_dim 160, `conv2d` serving `groups`, `conv1d_dw` in its symmetric form, `qk_norm_rope` in neox form at `rot/2 = 80` and `conv1d` at a padded stride of one now have device kernels, and `subframe_expand` and `seg_groupnorm` are new in `libgeneric`. Its word starts agree with the host's to 2.3 ms on average over 924 words |
+
 ---
 
 ## Per-Model Notes & Traps
+
+### Relic-Y2K-20B-Chat (`relicy2k`)
+
+The [General Reasoning checkpoint](https://huggingface.co/GeneralReasoning/Relic-Y2K-20B-Chat/tree/cbaa70b4916569483293b65ea74b383b87b7364f) reports `model_type=qwen3` and `architectures=["Y2kSwaForCausalLM"]`. Each group of five layers uses four 1,024-token windows (RoPE base 10,000) followed by one full-attention layer (base 1,000,000). Both use absolute positions and Q/K RMSNorm.
+
+Set `CHECKPOINT` to the local checkpoint directory. For BF16, omit the recipe and use a separate output file. Add `--plan-only` to inspect the mapping without writing weights.
+
+```sh
+export RADIANCE_HOME="$PWD/build/radiance_home"
+build/bin/rad-convert "$CHECKPOINT" --cpu --kernels libref --max-spec 0 \
+    --chat-template "$CHECKPOINT/chat_template.jinja" -o relic-bf16.rad
+```
+
+For IQ8R-V4, set `CALIB` to the directory of BF16-domain RADGRAM2 files for this checkpoint (see [calibration](TOOLS.md)). The [recipe](../data/recipes/relic-y2k-20b-iq8r-v4.recipe) rotates the transformer linears with FWHT128, leaves the int8 output head unrotated and keeps the token embeddings in BF16.
+
+```sh
+CALIB="${CALIB:?set CALIB to the Gram directory}" build/bin/rad-convert "$CHECKPOINT" \
+    --cpu --kernels libref --max-spec 0 --chat-template "$CHECKPOINT/chat_template.jinja" \
+    --recipe data/recipes/relic-y2k-20b-iq8r-v4.recipe -o relic-iq8r.rad
+```
+
+Use one GPU for IQ8R-V4. The 22,400-wide down projection has 175 groups of 128, so equal TP2 shards would split a scale group. For a 32 GiB card, save this as `relic.yaml` and run `build/bin/radiance --config relic.yaml` from the directory containing the container.
+
+```yaml
+models:
+  chaty2k:
+    model: relic-iq8r.rad
+    tp: 1
+    cards: [0]
+    placement: all_vram
+    max-model-len: 32768
+    max-num-batched-tokens: 512
+    max-num-seqs: 1
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+```
 
 ### Poolside Laguna S 2.1 (`laguna`)
 
@@ -165,7 +206,19 @@ Run `rad-convert` from the repository root (the recipe names codebook files from
 
 Tiktoken merges the lowest-ranked pair; the converter writes every two-token split of every token as a merge, ordered by the merged token's rank, with `ignore_merges`. That is the same encoder. The pre-tokenizer is `config.pattern` (right-aligned digit groups of three). It carries a dead `\p{N}{1,2}` after the digit rule, which the loader drops with the rule. Specials are added tokens: template literals become control ids, and caller text that spells them stays text, as `mistral_common` encodes it. Checking against `tools/tekken_ref.py`, an independent tiktoken-style encoder that reads `tekken.json` directly, gave identical ids and an exact decode round trip on 17 files (about 290 KB: prose, code, numbers, 10 scripts, emoji, whitespace, every named special, fuzz), with special parsing both on and off (`rad-tokcheck --hf-dir … --roundtrip`, see [`docs/TOOLS.md`](TOOLS.md)).
 
-**MTP.** The release's one-layer MTP head (`mtp_linear`, `mtp_norm*`, `mtp_layers.0.*`: an SDSA mixer and a shortcut MoE on one residual stream, sharing the trunk's embedding and head) is a serial drafter, `arch/mistrallarge5/rad_block_ml5_mtp.h`. `rad-convert` declares at `--max-spec 4` by default and so writes it. **Speculative decoding is not served yet**: the GDP trunk's verify (`gdp_update`, one state a candidate) needs 1 + max_spec state slots a sequence, and the core gives a recurrent group two (the anchor form's), so a rejected draft resumes from the wrong state; on the host, with `--debug-draft-oracle`, greedy text left the plain run's within 3-16 tokens. Serving it needs an anchor-form `gdp_update` (see `arch/mistrallarge5/rad_block_gdp.h`). Until then the probe states no draft depth, so `num-speculative-tokens: auto` (the default) is 0; `spec-ngram`, and `num-speculative-tokens` > 0 on a container without the head, are refused at startup; `num-speculative-tokens` > 0 on a container with the head starts and stops the engine at the first verify step. Its draft core and index caches follow the trunk's `kv-cache-dtype` (the checkpoint states `mtp.dsa.fp8_kv_cache: false`; vLLM serves it FP8 anyway). The head's logits match `nemochonk-ref/golden/mtp_ref.py` (cos 0.99997, same greedy drafts over three rounds) given the same trunk hidden; that reference accepts 76 % / 48 % / 29 % of drafts 1-3 on a greedy continuation, about 2.5 tokens a verify step.
+**Recipes.** `nemochonk-nano-native.recipe` keeps the trunk BF16 as stored (63.1 GB). `nemochonk-nano-iq8r.recipe` (by 1337hero) puts the trunk's 152 large linears (`gdp_in`, `gdp_out`, `attn_qkv`, `attn_output`, `attn_idx_wq_b`, the dense `ffn_up`/`ffn_down`, `ffn_latent_in`, `ffn_up_shexp`) into IQ8R (60.2 GB); `ffn_latent_out` and `ffn_down_shexp` cannot be int8 (their inputs have no int8 pair). `nemochonk-nano-iq8r-head.recipe` adds the LM head as int8 with a bf16 scale per 128 of K, unrotated (59.5 GB); the plugin serves whichever head encoding the container holds, and the MTP draft reads the same head. In every recipe the routed experts are Mistral's MXFP4 bytes, copied. Convert the IQ8R recipes with `--set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128`.
+
+**Serving on 2x R9700 (TP2).** Set `placement: expert_tiered` and `host-pool-mib` explicitly (32-40 GiB; on auto the pool is too small for the experts and startup runs out of memory). `vision-tower-placement: ram` moves the Pixtral tower (3.1 GiB a rank) to host memory and gives that VRAM to the cache and experts. `num-speculative-tokens: 2` was the fastest MTP depth for mixed traffic. `max-num-seqs: 8` lets eight streams run instead of queueing behind four. `kv-cache-dtype` does not reach the sparse-MQA cache yet (`fp8` is refused, `i8` has no effect), so the cache stays BF16. The plugin declares chained launches (`chain_pays = always`). A decode profile on the BF16 trunk put the dense trunk GEMMs, not host-tiered experts, as the largest per-token cost; putting every expert on the cards did not speed decode, which is why the 8-bit trunk and head help.
+
+Measured on 2x R9700 at 210 W, TP2, MTP 2, eight sequences, a short T0.7 probe (single stream / 4 streams / 8 streams, prefill at 2K tokens):
+
+| container, image | tok/s | prefill tok/s |
+|---|---|---|
+| native, before chaining | 105 / 272 / 415 | 4.9K |
+| IQ8R trunk, before chaining | 122 / 312 / 456 | 5.6K |
+| IQ8R trunk + int8 head, chained | 141 / 325 / 543 | 5.6K |
+
+**MTP.** The release's one-layer MTP head (`mtp_linear`, `mtp_norm*`, `mtp_layers.0.*`: an SDSA mixer and a shortcut MoE on one residual stream, sharing the trunk's embedding and head) is a serial drafter, `arch/mistrallarge5/rad_block_ml5_mtp.h`. `rad-convert` declares at `--max-spec 4` by default and so writes it. Speculative decoding is served. Under speculation the core gives a recurrent group two state copies, so `gdp_update` runs in its anchor form (`state_form "anchor"`): column 0 holds the committed state, and each step first replays the previous step's accepted tokens (one record a token: log-decay and the normalised k, v, beta of each Householder step) before its own tokens. The probe states the head's depth (3) when the container carries it, so `num-speculative-tokens: auto` uses it; `spec-ngram` is served too. On 2x R9700 at TP2 (greedy, 256 tokens) the text matched the non-speculative run at every depth from 1 to 5; depth 2 was fastest on prose, lists and JSON and at 4 streams (about 82-110 tok/s single stream, 263 tok/s at 4 streams, against about 62 and 205 without speculation), and depth 3 was 2 % faster on code only. Later positions accept less (often under 0.3 past the third draft), so `num-speculative-tokens: 2` is the better default for mixed traffic. Its draft core and index caches follow the trunk's `kv-cache-dtype` (the checkpoint states `mtp.dsa.fp8_kv_cache: false`; vLLM serves it FP8 anyway). The head's logits match `nemochonk-ref/golden/mtp_ref.py` (cos 0.99997, same greedy drafts over three rounds) given the same trunk hidden; that reference accepts 76 % / 48 % / 29 % of drafts 1-3 on a greedy continuation, about 2.5 tokens a verify step.
 
 **Template.** `deploy/chat-templates/mistrallarge5.jinja` renders prompts that match a restatement of `mistral_common`'s v15 rules (`InstructTokenizerV15` and `InstructRequestNormalizerV15`); `tools/mistrallarge5_chat_check.py` checks the template string for string against that restatement. `mistral_common` itself is not installed or run here.
 
@@ -194,6 +247,41 @@ Tiktoken merges the lowest-ranked pair; the converter writes every two-token spl
 
 ### Qwen3-VL (`qwen3vl`)
 Convert BF16 checkpoints with `data/recipes/qwen3vl-32b-w4a8.recipe` (`rad-convert <hf_dir> -o qwen3-vl-32b-w4a8.rad --recipe data/recipes/qwen3vl-32b-w4a8.recipe --max-ctx 262144`). Set `mm-max-patches: 0` in YAML for a text-only deployment; no speculative drafter is paired.
+
+### Cohere Transcribe 2 (`cohereasrv2`)
+Convert it: the conformer's batch norm is folded into the per-channel affine it is in evaluation
+mode, and a fold changes the stored values, so it is a recipe's decision like any quantiser's.
+
+```sh
+rad-convert <CohereLabs/cohere-transcribe-2.0> \
+    --tokenizer2 <CohereLabs/cohere-transcribe-2.0>/alignment_tokenizer/tokenizer.json \
+    --chat-template data/cohereasrv2-chat-template.jinja \
+    --recipe data/recipes/cohere-transcribe-2-bf16.recipe \
+    -o cohere-transcribe-2-bf16.rad
+```
+
+The chat template is the repository's rather than the checkpoint's, and without it
+`/v1/chat/completions` answers 501. The checkpoint's reads the decoder prompt's `language` and
+`transcript_mode` off a content block this engine's chat message does not carry, so it raises on the
+capability probe's own one-message conversation; and it builds each marker by concatenation, which
+leaves `<|` and `|>` as ordinary text and costs 17 tokens for the prompt's five. Send them as
+`chat_template_kwargs`.
+
+The recipe is two lines (`a.blk.*.bnm` and `a.blk.*.bnv`, `cast dtype=bf16`): `(x - mean) /
+sqrt(var + eps) * gain + bias` is `(x - mean') / std'` with `std' = std / gain` and
+`mean' = mean - bias * std / gain`, so the model serves the norm with a channel norm and no eps,
+and the four tensors the checkpoint ships become two vectors. `--tokenizer2` bakes the alignment
+vocabulary in, which is what the word-timestamp heads read their labels through; a container without
+it has no word timestamps, and neither has the route that would ask for them.
+
+Its encoder is declared with `cross`, which is what tells the core the clip is not in the token
+stream: every sequence stages the whole item each step and the decoder's cross-attention reads the
+rows, so `RadBatch::mm_cu` bounds one sequence's item rather than a run of tokens. The 1280-to-1024
+bridge is part of the encoder pass, so `n_embd` is the width the decoder reads. Word times are the
+encoder pass's `align_out` / `bound_out` read back onto the item and turned into seconds by
+`core/mm/align.cpp` once the decoder has produced the transcript; `/v1/audio/transcriptions` with
+`timestamp_granularities[]=word` returns them as `words`. Reference parity lives in
+`tests/mkcoheregoldens.py` and `tests/cohereasr_golden.h`.
 
 ### Qwen3-Embedding & Qwen3-Reranker (`qwen3_embed`)
 Serve Hugging Face checkpoints directly (`tp: 1`), or quantise FFNs with `data/recipes/qwen3-retrieval-ffn-iq8r-rtn.recipe`. Reference parity scripts live in `tests/gen/qwen3_retrieval_reference.py` and `tests/gen/mkqwen3retrievalgolden.py`.

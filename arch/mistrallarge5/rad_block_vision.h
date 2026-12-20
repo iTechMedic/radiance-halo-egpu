@@ -1,7 +1,7 @@
 /* rad_block_vision.h -- NemoChonk's Pixtral vision tower and projector, Mistral-native names, BF16.
  *
- * The math is nemochonk-ref spec mtp_vision_io.md §2 (vLLM's pixtral.py, the ML5/Pixtral path); the
- * structure is arch/nemotron35_embed/pixtral.h's (radiance_map.md gap 13), re-spelt for the
+ * The math is the MistralLarge5 specification(vLLM's pixtral.py, the ML5/Pixtral path); the
+ * structure is arch/nemotron35_embed/pixtral.h's (), re-spelt for the
  * consolidated checkpoint:
  *
  *   x   = patches @ patch_conv^T                         [N, 3*14*14] -> [N, 2048], no bias

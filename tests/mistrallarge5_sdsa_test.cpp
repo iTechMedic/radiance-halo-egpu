@@ -13,9 +13,17 @@
 namespace {
 using namespace rad::arch;
 
-void sdsa_encs(RadBuilder& b, bool iq8r) {
+void sdsa_encs(RadBuilder& b, bool iq8r, int64_t group = 256) {
     const auto bf16 = rad_enc_plain(RAD_BF16);
-    const auto trunk = iq8r ? rad_enc_iq8r() : bf16;
+    RadEncoding trunk = bf16;
+    if (iq8r) {
+        if (group == 256) {
+            trunk = rad_enc_iq8r(256);
+        } else {
+            trunk = rad_enc_affine(RAD_I8, RAD_BF16, 1, group);
+            rad_enc_copy_str(trunk.transform, "fwht128");
+        }
+    }
     b.encs = {
         { "attn_idx_wkw", bf16 },
         { "attn_qkv", trunk },
@@ -101,7 +109,7 @@ struct Built {
 /* Two `*` layers (sublayers 5 and 12) over one wire and one pair of caches. */
 std::unique_ptr<Built> build(const Geom& g, bool iq8r, Sdsa::Config cfg = {}) {
     auto x = std::make_unique<Built>();
-    sdsa_encs(x->b, iq8r);
+    sdsa_encs(x->b, iq8r, g.i8_group ? g.i8_group : 256);
     x->in = make_in(x->b, x->nm, g);
     x->w.in = x->in.a;
     x->w.out = decl_b(&x->b, "out", RAD_BF16, { g.max_tok, Sdsa::kEmbd });
@@ -115,8 +123,18 @@ std::unique_ptr<Built> build(const Geom& g, bool iq8r, Sdsa::Config cfg = {}) {
 }
 
 void run_step(Built& x, const std::vector<int>& dq, const std::vector<int>& pq, int64_t T,
-              std::vector<std::string>* ops_out = nullptr) {
-    auto k = kit(x.b, dq, pq);
+              std::vector<std::string>* ops_out = nullptr, int32_t prefill_ctx = 0) {
+    auto k = kit(x.b, dq, pq, prefill_ctx);
+    const int64_t need_pitch = std::max<int64_t>(16, (k->b.max_ctx_len + Sdsa::kKvBlock - 1) / Sdsa::kKvBlock);
+    if (need_pitch > 16) {
+        k->table.assign((size_t)(k->b.n_seq * need_pitch), 0);
+        for (size_t i = 0; i < k->table.size(); ++i) k->table[i] = (int32_t)i;
+        for (auto& gb : k->kv) {
+            gb.block_table = k->table.data();
+            gb.block_table_pitch = need_pitch;
+            gb.max_blocks = need_pitch;
+        }
+    }
     RadCtx c;
     c.b = &x.b;
     c.batch = &k->b;
@@ -184,8 +202,8 @@ TEST(sdsa_declares_indexer_and_sparse_mqa_at_tp1) {
     /* No rope anywhere; the indexer's constants. */
     CHECK_EQ(count_op(B.b, "rope"), 0);
     CHECK_EQ(count_op(B.b, "dsa_query"), 0);
-    CHECK_EQ(count_op(B.b, "dsa_quant"), 4);
-    CHECK_EQ(count_op(B.b, "layernorm"), 4);
+    CHECK_EQ(count_op(B.b, "dsa_quant"), 2);
+    CHECK_EQ(count_op(B.b, "layernorm"), 2);
     const RecOp* score = find_op(B.b, "dsa_token_score");
     REQUIRE(score);
     CHECK_EQ(pint(score, "heads"), 4);
@@ -207,10 +225,23 @@ TEST(sdsa_declares_indexer_and_sparse_mqa_at_tp1) {
     CHECK_EQ(count_op(B.b, "kv_store"), 2);
     CHECK_EQ(count_op(B.b, "all_reduce"), 0);
 
-    /* A decode step and a prefill; the indexer key is stored before its score, K/V before the
-     * attention. */
+    /* Short context (live_cols <= 2048): indexer keys are stored, scoring is bypassed. */
+    std::vector<std::string> ops_short;
+    run_step(B, { 1, 1 }, { 30 }, 32, &ops_short);
+    int s_store = -1, s_istore = -1, s_scr = -1, s_sel = -1, s_att = -1;
+    for (int i = 0; i < (int)ops_short.size(); ++i) {
+        if (ops_short[i] == "kv_store" && s_store < 0) s_store = i;
+        if (ops_short[i] == "dsa_index_store" && s_istore < 0) s_istore = i;
+        if (ops_short[i] == "dsa_token_score" && s_scr < 0) s_scr = i;
+        if (ops_short[i] == "dsa_token_select" && s_sel < 0) s_sel = i;
+        if (ops_short[i] == "mqa_attn_sparse" && s_att < 0) s_att = i;
+    }
+    CHECK(s_store >= 0 && s_att > s_store);
+    CHECK(s_istore >= 0 && s_scr < 0 && s_sel > s_istore && s_att > s_sel);
+
+    /* Past topk (2048): indexer key is stored before its score, K/V before the attention. */
     std::vector<std::string> ops;
-    run_step(B, { 1, 1 }, { 30 }, 32, &ops);
+    run_step(B, { 1, 1 }, { 30 }, 32, &ops, 2500);
     int store = -1, istore = -1, scr = -1, att = -1;
     for (int i = 0; i < (int)ops.size(); ++i) {
         if (ops[i] == "kv_store" && store < 0) store = i;
@@ -244,6 +275,8 @@ TEST(sdsa_fp8_row_iq8r_tp2) {
         CHECK_EQ(pint(attn, "heads"), 8);
         CHECK(pstr(attn, "kv_dtype") == "fp8_ds");
         CHECK_EQ(count_op(B.b, "all_reduce"), 2);
+        /* IQ8R (group 256) fuses both post-attention had_quant_act_i8g ops into mqa_attn_sparse. */
+        CHECK_EQ(count_op(B.b, "had_quant_act_i8g"), 3);
         const RecWeight* wqkv = find_w(B.b, "blk.5.attn_qkv.weight");
         REQUIRE(wqkv);
         CHECK_EQ(wqkv->d.shape[0], 2048 + 512);
@@ -251,8 +284,34 @@ TEST(sdsa_fp8_row_iq8r_tp2) {
     }
 }
 
-/* A step taller than the score plane is scored in slices (ERNIE's rule): 256 MiB of f32 scores at
- * a 524288-token context is 128 rows. */
+/* At group 128 rotated int8, mqa_attn_sparse fuses the post-attention FWHT-128 quantisation
+ * directly (no standalone had_quant_act_i8g on sdsa.attn). */
+TEST(sdsa_fp8_row_i8g128_fuses_attn_quant) {
+    Geom g = sdsa_geom(true, 2, 0);
+    g.i8_group = RAD_SCALE_GROUP;
+    Sdsa::Config cfg{};
+    cfg.fp8_kv = true;
+    auto x = build(g, true, cfg);
+    REQUIRE(x);
+    Built& B = *x;
+    /* Only the input quantiser + the two qin_quant ops remain; both attn_quant ops are fused. */
+    CHECK_EQ(count_op(B.b, "had_quant_act_i8g"), 3);
+    std::vector<std::string> ops;
+    run_step(B, { 1 }, { 63 }, 64, &ops);
+    int n_had = 0;
+    for (const auto& o : ops) n_had += o == "had_quant_act_i8g";
+    /* Short context bypasses q_input_norm too, so only the caller's input quantiser runs. */
+    CHECK_EQ(n_had, 1);
+    std::vector<std::string> ops_long;
+    run_step(B, { 1 }, { 63 }, 64, &ops_long, 2500);
+    int n_had_long = 0;
+    for (const auto& o : ops_long) n_had_long += o == "had_quant_act_i8g";
+    /* Past topk: caller input quantiser + two qin_quant ops; both attn_quant ops remain fused. */
+    CHECK_EQ(n_had_long, 3);
+}
+
+/* The score buffer is flat 1D (256 MiB = 128 * 524288 floats at 524288 max_ctx) and packs rows
+ * against live_cols: short contexts fit in one slice, while full-context steps slice at 128 rows. */
 TEST(sdsa_slices_scoring_past_the_plane) {
     const Geom g = sdsa_geom(false, 1, 0, 512, 524288);
     auto x = build(g, false);
@@ -260,13 +319,13 @@ TEST(sdsa_slices_scoring_past_the_plane) {
     Built& B = *x;
     const RecBuf* sbuf = find_b(B.b, "sdsa.scores");
     REQUIRE(sbuf);
-    CHECK_EQ(sbuf->d.shape[0], 128);
-    CHECK_EQ(sbuf->d.shape[1], 524288);
+    CHECK_EQ(sbuf->d.rank, 1);
+    CHECK_EQ(sbuf->d.shape[0], (int64_t)128 * 524288);
     std::vector<std::string> ops;
-    run_step(B, {}, { 256, 256 }, 512, &ops);
+    run_step(B, {}, { 256, 256 }, 512, &ops, 2500);
     int n_score = 0;
     for (const auto& o : ops) n_score += o == "dsa_token_score";
-    CHECK_EQ(n_score, 2 * 4);
+    CHECK_EQ(n_score, 2 * 1);
 }
 
 /* A world that does not divide the 16 heads, or attention-zero ranks, is refused by name. */

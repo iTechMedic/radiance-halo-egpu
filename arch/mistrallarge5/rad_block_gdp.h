@@ -11,7 +11,7 @@
  *     [a | b]         = [w_decay; w_beta] x            one bf16 GEMM, `gdp_ab`   (24 + 72 rows)
  *     [q | k | v]    <- silu(depthwise causal conv, 4 taps, no bias)  `ple_conv`  §3
  *     o               = gdp_update / gdp_chunk(q, k, v, a, b; A_log, dt_bias)       §4, §7
- *     y               = rmsnorm_groups(o * silu(z), head_v, 1e-5) * o_norm  `gdp_o_norm` §5
+ *     y               = rmsnorm_groups(o * silu(z), head_v, 1e-5) * o_norm          §5
  *     out             = wo y                            `gdp_out`, column-sharded, then reduced
  *
  * Head-major rows (§2): row r of wk is head r / 384, Householder step (r / 128) % 3, so a rank's
@@ -30,10 +30,14 @@
  *
  * o_norm is RMSNormGated(1536, eps 1e-5, group 64, norm_before_gate False, silu): the gate comes
  * BEFORE the norm, a group is one head, and the gain is per element ([1536], no +1) (§5). That is
- * `gdp_o_norm`: silu(z) * o, the RMS over each head's head_v and the gain, in f32 and rounded once
- * to bf16, as the reference computes it. gdn_gated_rmsnorm does not fit: it norms before the gate
- * and shares one [head_v] gain across heads. (The act_mul -> rmsnorm -> mul_weight chain this
- * replaced rounded four times, about 3.5e-3 relative from the reference over a head.)
+ * Mamba-2's gated norm, so it is nemotronh's three ops: act_mul (silu(z) * o), a gainless rmsnorm
+ * over rows of head_v, and mul_weight with the [H * head_v] gain. gdn_gated_rmsnorm does not fit:
+ * it norms before the gate and shares one [head_v] gain across heads.
+ *
+ * Cost of that split: the reference computes silu(z) * o, the norm and the gain in f32 and rounds
+ * once to bf16; here silu(z), the product, the normed row and the gained row are each rounded to
+ * bf16 (act_mul rounds its activation before the product). Four bf16 roundings where the reference
+ * has one, about 2^-9 relative each. A fused gate-then-norm op would remove them.
  *
  * ============================== STATE AND STEPS ==============================
  *
@@ -45,20 +49,23 @@
  *              (the last 3 raw, pre-conv inputs, §3; 99 KiB a layer a sequence at TP1)
  *
  * A step is sorted decode-first (batch_split): decode sequences run `ple_conv` with num_accepted
- * and gdp_update in `verify` mode (per_candidate: state_idx column num_accepted - 1 read, each
- * row's state written to its own column; anchor: see below), prefill sequences run `ple_conv` with has_init
+ * and gdp_update in `verify` mode (one candidate a row: state_idx column num_accepted - 1 read,
+ * each row's state written to its own column), prefill sequences run `ple_conv` with has_init
  * (ctx_lens) and gdp_chunk, which commits only the final state. Both start from zeros at context 0.
  *
- * Speculative decoding (the MTP head, --spec-ngram) keeps the state in the `anchor` form
- * (abi/rad_gdp_anchor.h), kda_update's and the gated delta net's: under n_spec > 0 the core gives
- * a RAD_KV_LINEAR group two slots a sequence (core/mem/kv.cpp KVGroupPlan::state_copies) and a
- * state_idx row of six columns, 0-2 naming the committed state and 3-5 the scratch slot. A verify
- * window replays the last window's accepted rows from their records onto column 0, then runs its
- * own rows, recording each; a prefill (gdp_chunk) commits column 0 and clears the record count.
- * The per-candidate form would need 1 + max_spec distinct slots a sequence, which the core does
- * not give: with it, candidates overwrote each other and a rejection resumed from the wrong
- * state. A verify window is at most rad_gdp_anchor_tmax rows (8 at NemoChonk's head), checked at
- * declare. The conv window rolls as gdn_conv_update's (ple_conv's `num_accepted`).
+ * Speculative decoding. Under max_spec > 0 gdp_update runs in the `anchor` state form (ref_gdp.cpp
+ * anchor_head): the core gives a LINEAR group two copies and a six-column state_idx row, so the
+ * per-candidate form (one state a column, column t for candidate t) would alias candidates 0..2 onto
+ * the committed copy. The anchor keeps the committed state in column 0 (the state before this step's
+ * tokens) and one record a token in column 3's copy: the token's decay, and each Householder step's
+ * normalised key, value and beta. The next step replays its first num_accepted records onto the
+ * anchor, so a rejection resumes from the accepted prefix. A fresh slot's records are zero, which
+ * replays as the identity, so prefill needs nothing written. Per-candidate (max_spec 0) is one row a
+ * sequence and one column, the form the core gives an unspeculated group.
+ *
+ * A declare at max_spec > 0 still succeeds, so rad-convert's default (--max-spec 4) writes the MTP
+ * head and the head's graph is lint-stepped. The plugin refuses only what it can tell is a serve
+ * without a head (mistrallarge5.cpp declare()).
  *
  * Tensor parallelism: whole heads a rank (24 = 12 x 2 = 6 x 4); uneven splits are refused.
  */
@@ -66,7 +73,6 @@
 #define RAD_BLOCK_GDP_H
 
 #include <arch/rad_linear.h>
-#include "rad_gdp_anchor.h"
 
 #include <cmath>
 #include <cstdio>
@@ -144,9 +150,15 @@ struct GdpQ {
     QuantAct   q_o{};
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
     rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_chunk = 0;
-    rad_op     op_onorm = 0, op_ar = 0;
+    rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_gate_fused = 0, op_ar = 0;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
+    /* Set at declare when the 4-tap causal conv + SiLU fuses into gdp_update's anchor v64 kernel. */
+    bool       fuse_conv = false;
+    /* Set at declare when the [a | b] bf16 projection also fuses into gdp_update's anchor v64 kernel. */
+    bool       fuse_ab = false;
+    /* Set at declare when Mamba-2 gated RMSNorm + FWHT128 int8 quant also fuses into gdp_update. */
+    bool       fuse_gate = false;
 
     /* The transient buffers of Wire at this geometry, `w.h` and `w.out` excepted (the caller's).
      * `i8`/`g8` as ActQ::declare_qs takes them for the out projection's input. */
@@ -159,7 +171,8 @@ struct GdpQ {
         w->core = decl_b(b, nm.f("gdp_core"), RAD_BF16, { T, c.z_dim() });
         w->o.x  = decl_b(b, nm.f("gdp_o"),    RAD_BF16, { T, c.z_dim() });
         if (!w->in || !w->ab || !w->qkv || !w->core || !w->o.x) return RAD_E_INVAL;
-        return w->o.declare_qs(b, nm, g, "gdp_o", c.z_dim(), 0, i8, !i8, g8);
+        return w->o.declare_pair(b, nm, g, "gdp_o", c.z_dim(), 0, i8, g8,
+                                 "gdp_gate_norm_had_quant_i8g");
     }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -237,50 +250,102 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                            RAD_WEIGHTS(w_conv)),
                  { w.in }, { w.qkv });
 
-    /* The state form (see the header): anchor when the deployment speculates. A verify window
-     * (1 + max_spec rows) and an accepted prefix must fit the scratch block's records. */
-    const char* form = g.max_spec > 0 ? "anchor" : "per_candidate";
-    if (g.max_spec > 0 && g.max_spec + 1 > rad_gdp_anchor_tmax(cfg.head_k, cfg.head_v, n)) {
-        fprintf(stderr, "radiance: gdp: a verify window of %lld rows does not fit the anchor "
-                        "form's %lld records a head (head_k %lld, head_v %lld, %lld steps)\n",
-                (long long)(g.max_spec + 1),
-                (long long)rad_gdp_anchor_tmax(cfg.head_k, cfg.head_v, n),
-                (long long)cfg.head_k, (long long)cfg.head_v, (long long)n);
-        return RAD_E_UNSUPPORTED;
+    const char* on = nm.f("blk.%d.gdp_out", l);
+    RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
+    const bool out_needs_x = out.reads_x && !(w.o.q8_fed && out.probed_i8);
+    op_gate = op_norm = op_gain = op_gate_fused = 0;
+    if (!out_needs_x && w.o.q8_fed && w.o.q8_rot && w.o.cq() && w.o.cs() && w.o.cg() == 128 &&
+        cfg.head_v == 64 && (zd & 127) == 0 && rad_op_declared(b, "gdp_gate_norm_had_quant_i8g")) {
+        op_gate_fused = rw(b, RAD_OP(b, "gdp_gate_norm_had_quant_i8g",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
+                                                RAD_INT("head_dim", cfg.head_v),
+                                                RAD_F64("eps", cfg.norm_eps),
+                                                RAD_INT("group", w.o.cg()),
+                                                RAD_STR("dtype", "bf16")),
+                                     RAD_WEIGHTS(w_gain)),
+                           { w.in, w.core }, { w.o.cq(), w.o.cs() });
     }
+
     const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* §4: 128^-0.5 on q^ */
-    op_update = rw(b, RAD_OP(b, "gdp_update",
-                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                        RAD_INT("head_k", cfg.head_k),
-                                        RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
-                                        RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
-                                        RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
-                                        RAD_STR("state_form", form)),
-                             RAD_WEIGHTS(w_a_log, w_dt_bias)),
-                   { w.qkv, w.ab }, { w.core });
+    const char* sf = g.max_spec > 0 ? "anchor" : "per_candidate";
+    fuse_conv = cfg.head_k == 128 && cfg.head_v == 64 && cfg.conv_width == 4;
+    fuse_ab = fuse_conv && g.n_embd >= 8 && (g.n_embd & 7) == 0 &&
+              (!g.dtype || !std::strcmp(g.dtype, "bf16"));
+    fuse_gate = fuse_ab && op_gate_fused != 0 && (H % 2 == 0);
+    if (fuse_gate) {
+        op_update = rw(b, RAD_OP(b, "gdp_update",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                            RAD_INT("head_k", cfg.head_k),
+                                            RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
+                                            RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
+                                            RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
+                                            RAD_STR("state_form", sf),
+                                            RAD_F64("norm_eps", cfg.norm_eps)),
+                                 RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain)),
+                       { w.in, w.h.x }, { w.o.x, w.o.cq(), w.o.cs() });
+    } else if (fuse_ab) {
+        op_update = rw(b, RAD_OP(b, "gdp_update",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                            RAD_INT("head_k", cfg.head_k),
+                                            RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
+                                            RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
+                                            RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
+                                            RAD_STR("state_form", sf)),
+                                 RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab)),
+                       { w.in, w.h.x }, { w.core });
+    } else if (fuse_conv) {
+        op_update = rw(b, RAD_OP(b, "gdp_update",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                            RAD_INT("head_k", cfg.head_k),
+                                            RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
+                                            RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
+                                            RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
+                                            RAD_STR("state_form", sf)),
+                                 RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv)),
+                       { w.in, w.ab }, { w.core });
+    } else {
+        op_update = rw(b, RAD_OP(b, "gdp_update",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                            RAD_INT("head_k", cfg.head_k),
+                                            RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
+                                            RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
+                                            RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
+                                            RAD_STR("state_form",
+                                                    g.max_spec > 0 ? "anchor" : "per_candidate")),
+                                 RAD_WEIGHTS(w_a_log, w_dt_bias)),
+                       { w.qkv, w.ab }, { w.core });
+    }
     op_chunk = rw(b, RAD_OP(b, "gdp_chunk",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
                                        RAD_INT("head_k", cfg.head_k),
                                        RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
                                        RAD_INT("chunk", cfg.chunk), RAD_F64("scale", scale),
-                                       RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16"),
-                                       RAD_STR("state_form", form)),
+                                       RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16")),
                             RAD_WEIGHTS(w_a_log, w_dt_bias)),
                   { w.qkv, w.ab }, { w.core });
 
-    /* The mamba2 gate (see the header): silu(z) * o, the norm over each head's head_v, the gain,
-     * one rounding. */
-    op_onorm = rw(b, RAD_OP(b, "gdp_o_norm",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                       RAD_INT("head_v", cfg.head_v), RAD_F64("eps", cfg.norm_eps),
-                                       RAD_STR("dtype", "bf16")),
-                            RAD_WEIGHTS(w_gain)),
-                  { w.in, w.core }, { w.o.x });
-    if (!op_ab || !op_conv || !op_update || !op_chunk || !op_onorm) return RAD_E_INVAL;
-
-    const char* on = nm.f("blk.%d.gdp_out", l);
-    RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
-    if (!out.reads_x) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
+    if (!op_gate_fused) {
+        /* The mamba2 gate (see the header): silu(z) * o, the norm over each head's head_v, the gain. */
+        op_gate = rw(b, RAD_OP(b, "act_mul",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
+                                          RAD_STR("act", "silu"), RAD_STR("dtype", "bf16")),
+                               RAD_NOWEIGHTS),
+                     { w.in, w.core }, { w.o.x });
+        op_norm = rw(b, RAD_OP(b, "rmsnorm",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * H),
+                                          RAD_INT("n", cfg.head_v), RAD_F64("eps", cfg.norm_eps),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_NOWEIGHTS),
+                     { w.o.x }, { w.o.x });
+        op_gain = rw(b, RAD_OP(b, "mul_weight",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_WEIGHTS(w_gain)),
+                     { w.o.x }, { w.o.x });
+        if (!op_gate || !op_norm || !op_gain) return RAD_E_INVAL;
+        if (!out_needs_x) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
+    }
+    if (!op_ab || !op_conv || !op_update || !op_chunk) return RAD_E_INVAL;
     RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));
     if (own_reduce && g.world > 1) {
@@ -303,36 +368,78 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t conv_dim = cfg.conv_dim();
 
     in.step(c, w.h, w.in, T);
-    RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
 
     /* Decode sequences [0, D) over rows [0, DT), then prefill sequences [D, S). Per-sequence
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
+    if (!fuse_ab || D < S)
+        RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     for (int verify = 1; verify >= 0; --verify) {
         const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
         if (!seqs) continue;
         const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
         const RadOperand init = praw(batch->ctx_lens + seq0, RAD_I32, seqs);
         const RadOperand accepted = verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
-        RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
-                    kv_cache(kv_conv, layer), cu, RAD_NONE,
-                    praw(cv->state_index + seq0, RAD_I32, seqs), init, accepted,
-                    brows(w.qkv, rows));
-        const RadOperand q = bcol(w.qkv, 0, qd, rows), k = bcol(w.qkv, qd, kd, rows),
-                         v = bcol(w.qkv, qd + kd, vd, rows), a = bcol(w.ab, 0, H, rows),
-                         bb = bcol(w.ab, H, H * cfg.householder, rows);
+        const RadOperand cidx = praw(cv->state_index + seq0, RAD_I32, seqs);
         const RadOperand idx = praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch);
-        if (verify)
+        if (verify && fuse_gate) {
+            const RadOperand q = bcol(w.in, 0, qd, rows), k = bcol(w.in, qd, kd, rows),
+                             v = bcol(w.in, qd + kd, vd, rows), z = bcol(w.in, conv_dim, zd, rows);
+            RAD_ISSUE_N(c, op_update, rows, q, k, v, RAD_NONE, RAD_NONE, RAD_W(w_a_log),
+                        RAD_W(w_dt_bias), kv_cache(kv_state, layer), idx, cu, accepted, init,
+                        brows(w.o.x, rows), RAD_W(w_conv), kv_cache(kv_conv, layer), cidx,
+                        brows(w.h.x, rows), RAD_W(w_ab), z, RAD_W(w_gain),
+                        brows(w.o.cq(), rows), brows(w.o.cs(), rows));
+        } else if (verify && fuse_ab) {
+            const RadOperand q = bcol(w.in, 0, qd, rows), k = bcol(w.in, qd, kd, rows),
+                             v = bcol(w.in, qd + kd, vd, rows);
+            RAD_ISSUE_N(c, op_update, rows, q, k, v, RAD_NONE, RAD_NONE, RAD_W(w_a_log),
+                        RAD_W(w_dt_bias), kv_cache(kv_state, layer), idx, cu, accepted, init,
+                        brows(w.core, rows), RAD_W(w_conv), kv_cache(kv_conv, layer), cidx,
+                        brows(w.h.x, rows), RAD_W(w_ab));
+        } else if (verify && fuse_conv) {
+            const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
+            const RadOperand q = bcol(w.in, 0, qd, rows), k = bcol(w.in, qd, kd, rows),
+                             v = bcol(w.in, qd + kd, vd, rows);
             RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
-                        kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows));
-        else
-            RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
-                        kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
+                        kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows),
+                        RAD_W(w_conv), kv_cache(kv_conv, layer), cidx);
+        } else {
+            const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
+            RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
+                        kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, accepted,
+                        brows(w.qkv, rows));
+            const RadOperand q = bcol(w.qkv, 0, qd, rows), k = bcol(w.qkv, qd, kd, rows),
+                             v = bcol(w.qkv, qd + kd, vd, rows);
+            if (verify)
+                RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                            kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows));
+            else
+                RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                            kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
+        }
     }
-    RAD_ISSUE_N(c, op_onorm, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T), RAD_W(w_gain),
-                brows(w.o.x, T));
-    q_o.step(c, T);
+    if (op_gate_fused) {
+        if (fuse_gate && DT > 0) {
+            if (T > DT) {
+                const int64_t n_pre = T - DT;
+                RAD_ISSUE_N(c, op_gate_fused, n_pre,
+                            bcol_at(w.in, DT, cfg.in_dim(), conv_dim, zd, n_pre),
+                            brow_slice(w.core, DT, n_pre, zd), RAD_W(w_gain),
+                            brow_slice(w.o.cq(), DT, n_pre, zd),
+                            brow_slice(w.o.cs(), DT, n_pre, zd / w.o.cg()), RAD_NONE);
+            }
+        } else {
+            RAD_ISSUE_N(c, op_gate_fused, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T),
+                        RAD_W(w_gain), brows(w.o.cq(), T), brows(w.o.cs(), T), RAD_NONE);
+        }
+    } else {
+        RAD_ISSUE_N(c, op_gate, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T), brows(w.o.x, T));
+        RAD_ISSUE_N(c, op_norm, T * H, brows(w.o.x, T), RAD_NONE, brows(w.o.x, T));
+        RAD_ISSUE_N(c, op_gain, T, brows(w.o.x, T), RAD_W(w_gain), brows(w.o.x, T));
+        q_o.step(c, T);
+    }
     out.step(c, w.o, w.out, T);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
 }

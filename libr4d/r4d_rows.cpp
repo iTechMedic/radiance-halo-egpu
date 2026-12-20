@@ -37,8 +37,16 @@ int r4d_rad_ar_mhc_wide_init(const RadParam*, int, int rank, int world, void** o
 int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
 int r4d_rad_moe_gemm_i8a8_gated(const RadArgs*, RadStream);
 int r4d_shape_moe_gemm_i8_gated(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_rad_moe_mxfp4_relu2_fp8(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_gated(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs*);
+int r4d_rad_gemm_i8a8_quant_fp8(const RadArgs*, RadStream);
+int r4d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs*, RadStream);
+int64_t r4d_rad_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs*);
+int r4d_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int rank, int world, void** out);
+void r4d_rad_router_sigmoid_gemm_topk_scatter_fini(void*);
+int r4d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs*, RadStream);
+int r4d_shape_router_sigmoid_gemm_topk_scatter(const RadParam*, int, int operand, RadOpdDesc*);
 }
 
 #include <cstdlib>
@@ -1258,6 +1266,12 @@ static const RadConstraint cAttnDenseH80[] = {
 static const RadConstraint cAttnDenseH96[] = {
     C_EQ("head_dim", 96), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
+/* head_dim 160 without GQA: Cohere Transcribe 2's conformer, eight heads of 160 over a 1280-wide
+ * encoder, bidirectional over cu_seqlens segments -- the same shape as the vision towers' at 80
+ * and 96, and so the same instantiation. */
+static const RadConstraint cAttnDenseH160[] = {
+    C_EQ("head_dim", 160), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
+};
 /* head_dim 256 without GQA, sequences past the small kernel's. */
 static const RadConstraint cAttnDenseH256G1[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 1), C_GE("max_seqlen", 33), C_IN("dtype", "bf16"),
@@ -1316,16 +1330,6 @@ static const RadConstraint cGdpUpdate[] = {
 static const RadConstraint cGdpChunk[] = {
     C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
     C_GE("householder", 2), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
-    C_IN("dtype", "bf16"),
-};
-/* The rest of the GDP mixer (r4d_gdp_mixer.hip): the 4-tap conv at dilation 1, and
- * the output gate at any head_v up to 1024 (head_v / 8 a power of two up to 32 takes the vector
- * form, the rest one wave a head). */
-static const RadConstraint cPleConvW4[] = {
-    C_IN("dtype", "bf16"), C_EQ("width", 4), C_EQ("dilation", 1), C_GE("n", 1),
-};
-static const RadConstraint cGdpONorm[] = {
-    C_GE("heads", 1), C_LE("heads", 65535), C_GE("head_v", 1), C_LE("head_v", 1024),
     C_IN("dtype", "bf16"),
 };
 /* q_len <= 8 is the register window: the fold preloads a sequence's tokens into registers and
@@ -1542,10 +1546,13 @@ static const RadConstraint cRelu2Clamped[] = {
 static const RadConstraint cWres[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
 };
-/* n <= 8192: a thread a row's eight-column chunk, up to 1024 threads a workgroup. */
-static const RadConstraint cWresWrn[] = {
-    C_GE("M", 1), C_GE("n", 1), C_LE("n", 8192), C_GE("streams", 1), C_LE("streams", 8),
-    C_IN("dtype", "bf16"),
+static const RadConstraint cWresHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpGateNormHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_EQ("head_dim", 64),
+    C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
 };
 /* The gated residual. `n <= 7552` and `hc <= 4` bound hc*n at 30208, inside the 30576 bf16
  * elements kernel A can hold the normed row in after its 4384 bytes of static planes in 64 KiB
@@ -1645,6 +1652,15 @@ static const RadConstraint cDsaTokenSelect[] = { C_GE("M", 1),
                                                  C_GE("block_size", 1),
                                                  C_GE("seqs", 1) };
 /* NemoChonk's sparse attention (r4d_attn_mqa_sparse_h256.hip, r4d_quant_pow2_e4m3.hip). */
+/* NemoChonk's indexer (rad_block_sdsa.h): 4 heads, and top 2048 at window 0. ERNIE keeps the
+ * generic rows above. */
+static const RadConstraint cDsaTokenScoreH4[] = { C_GE("M", 1), C_LE("M", 65535), C_EQ("n", 128),
+                                                  C_EQ("heads", 4), C_GE("window", 0),
+                                                  C_GE("block_size", 1), C_GE("seqs", 1),
+                                                  C_IN("dtype", "fp8_e4m3") };
+static const RadConstraint cDsaTokenSelectNemo[] = { C_GE("M", 1), C_LE("M", 65535),
+                                                     C_EQ("topk", 2048), C_EQ("window", 0),
+                                                     C_GE("block_size", 1), C_GE("seqs", 1) };
 static const RadConstraint cMqaSparseBf16[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
                                                 C_LE("heads", 64), C_EQ("head_dim", 256),
                                                 C_GE("block_size", 1), C_IN("dtype", "bf16"),
@@ -1786,6 +1802,10 @@ static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE
                                                        C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
                                                        C_IN("dtype", "f32") };
+static const RadConstraint cRouterSigmoidGemmTopkScatter[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
+};
 /* The selection's bounds and the skinny GEMM's decode band: four 16-row tiles. */
 static const RadConstraint cRouterGemmTopkScatter[] = {
     C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
@@ -1799,6 +1819,73 @@ static const RadConstraint cMoeMx[] = {
     C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
     C_EQ("group", 128), C_IN("dtype", "mxfp4a8"),
 };
+static const RadConstraint cMoeMxRelu2Fp8[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_DIV("N", 32), C_DIV("K", 128),
+    C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_EQ("group", 128), C_IN("a_order", "token"), C_IN("dtype", "mxfp4a8"),
+};
+static int shape_moe_mxfp4_relu2_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t N = rad_param_getdim(p, n_p, "N", 0);
+    const int64_t K = rad_param_getdim(p, n_p, "K", 0);
+    const int64_t N1 = rad_param_geti(p, n_p, "N_odd", N);
+    const int64_t K1 = rad_param_geti(p, n_p, "K_odd", K);
+    const int64_t ne = rad_param_getdim(p, n_p, "n_expert", 0);
+    const int64_t top = rad_param_getdim(p, n_p, "top_k", 0);
+    const int64_t ag = rad_param_geti(p, n_p, "a_group", 128);
+    const int64_t og = rad_param_geti(p, n_p, "out_group", 32);
+    const int64_t parts = rad_param_geti(p, n_p, "parts", 1);
+    if (M <= 0 || N <= 0 || K <= 0 || N1 <= 0 || K1 <= 0 || ne < 2 || top <= 0 ||
+        (ag != 128 && ag != 32) || og != 32 || parts != 1 || (K % 128) || (K1 % 128))
+        return RAD_E_UNSUPPORTED;
+    const int64_t nn = N > N1 ? N : N1;
+    const int64_t nk = K > K1 ? K : K1;
+    if (nn % 32) return RAD_E_UNSUPPORTED;
+    const char* order = rad_param_gets(p, n_p, "a_order", "");
+    const int64_t ar = !std::strcmp(order, "sorted") ? M * top : M;
+    auto mk = [](uint32_t dt, int64_t d0, int64_t d1 = 0, int64_t d2 = 0) {
+        RadOpdDesc d{};
+        d.dtype = dt;
+        d.fill = RAD_FILL_NORMAL;
+        d.idx_const = -1;
+        if (d0 > 0) d.shape[d.rank++] = d0;
+        if (d1 > 0) d.shape[d.rank++] = d1;
+        if (d2 > 0) d.shape[d.rank++] = d2;
+        return d;
+    };
+    RadOpdDesc s0 = mk((uint32_t)RAD_U8, (ne + 1) / 2, N, K / 32);
+    RadOpdDesc s1 = mk((uint32_t)RAD_U8, ne / 2, N1, K1 / 32);
+    s0.fill = s1.fill = RAD_FILL_INDEX;
+    s0.idx_const = s1.idx_const = 127;
+    RadOpdDesc st = mk((uint32_t)RAD_I32, M * top);
+    st.fill = RAD_FILL_INDEX;
+    st.idx_max = M * top;
+    st.flags = RAD_OPD_F_IDX_UNIQUE;
+    RadOpdDesc eo = mk((uint32_t)RAD_I32, ne + 1);
+    eo.fill = RAD_FILL_INDEX;
+    eo.idx_max = M * top + 1;
+    eo.flags = RAD_OPD_F_IDX_PREFIX;
+    RadOpdDesc none{};
+    none.idx_const = -1;
+    none.flags = RAD_OPD_F_ABSENT;
+    const RadOpdDesc l[] = {
+        mk((uint32_t)RAD_F8E4M3, ar, nk),
+        mk((uint32_t)RAD_F32, ar, nk / ag),
+        mk((uint32_t)RAD_FP4E2M1, (ne + 1) / 2, N, K),
+        s0,
+        st,
+        eo,
+        mk((uint32_t)RAD_FP4E2M1, ne / 2, N1, K1),
+        s1,
+        mk((uint32_t)RAD_F8E4M3, M * top, nn),
+        mk((uint32_t)RAD_F32, M * top, nn / og),
+        none,
+    };
+    if (operand < 0 || operand >= (int)(sizeof(l) / sizeof(l[0]))) return RAD_E_SHAPE;
+    *out = l[operand];
+    return RAD_OK;
+}
 /* The same op at a four-bit expert weight: same band and operands, only the stored weight plane
  * and scale grid differ, so the dtype string alone separates the rows.
  *
@@ -1895,6 +1982,16 @@ static const RadConstraint cGemmNt64[] = {
  * mostly clamped rows; those shapes (the GDN a|b at 48, the shared-expert gate at 1) stay skinny. */
 static const RadConstraint cGemmNtTiled[] = {
     C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGemmNtF32M16[] = {
+    C_LE("M", 16), C_DIV("K", 256), C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
+};
+static const RadConstraint cGemmNtF32M64[] = {
+    C_LE("M", 2147483647), C_DIV("K", 16), C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
+};
+static const RadConstraint cGemmNtF32Tiled[] = {
+    C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 128), C_DIV("K", 64),
+    C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
 };
 /* The same GEMM over a bf16x12 weight (r4d_gemm_bf16x12_nt_m64.hip): the skinny bands, K in whole
  * 32-blocks. The M <= 16 row is the m64 row under its own name, so decode has a tuning entry of
@@ -2015,6 +2112,14 @@ static const RadConstraint cGemmNtQGatedI8[] = {
     C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", 256), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
 };
+static const RadConstraint cGemmNtQQuantFp8I8[] = {
+    C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", 32), C_EQ("group", R4D_I8_GROUP),
+    C_EQ("out_group", 32), C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmNtQRelu2HadI8g[] = {
+    C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
+    C_IN("dtype", "i8a8h"),
+};
 static const RadConstraint cGemmNtIqrTiled[] = {
     C_DIV("K", 256), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
@@ -2099,12 +2204,6 @@ static const RadConstraint cArRmsNorm[] = {
     C_DIV("n", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 2),
     C_P2P,
 };
-/* ar_wres_write_read_rmsnorm: the junction's bounds (cWresWrn), the message whole 16-byte words. */
-static const RadConstraint cArWresWrn[] = {
-    C_GE("M", 1), C_DIV("n", 8), C_LE("n", 8192), C_GE("streams", 1), C_LE("streams", 8),
-    C_IN("dtype", "bf16"), C_EQ("world_size", 2),
-    C_P2P,
-};
 /* The rotated int8 twins: `n DIV 128`, since a rotation block cannot straddle the end of a row
  * (which also gives the all-reduce's 16B words). */
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
@@ -2115,6 +2214,18 @@ static const RadConstraint cArRmsNormHadQuantI8g[] = {
 /* IQ8R's group: one scale per 256 columns, the row whole 256s. */
 static const RadConstraint cArRmsNormHadQuantIq8r[] = {
     C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2),
+    C_P2P,
+};
+static const RadConstraint cArGatherRmsNormHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
+    C_GE("top_k", 1), C_LE("top_k", 64), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2),
+    C_P2P,
+};
+static const RadConstraint cArGatherRmsNormHadQuantIq8r[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE),
+    C_GE("top_k", 1), C_LE("top_k", 64), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2),
     C_P2P,
 };
@@ -2129,6 +2240,23 @@ static const RadConstraint cArRmsNormHadQuantIq8r4[] = {
 static const RadConstraint cArHcWrite[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2),
+    C_P2P,
+};
+static const RadConstraint cArWresWrite[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 2),
+    C_P2P,
+};
+static const RadConstraint cArWresWriteReadHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_LE("n", 24576),
+    C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"), C_EQ("world_size", 2),
+    C_P2P,
+};
+static const RadConstraint cArWresWriteReadHadQuantIq8r[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP_WIDE), C_LE("n", 24576),
+    C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("dtype", "bf16"), C_EQ("world_size", 2),
     C_P2P,
 };
 /* The same at four ranks, with the wide family's handshake (r4d_ar_wide.h). Exact wire only: the
@@ -3120,6 +3248,16 @@ ROW_DEV_NOTUNE("dsa_token_select_i32", "dsa_token_select", "attn",
     "topk>=1, window>=0, block_size>=1; causal remote union window",
     "f32 scores, i32 tables & positions, i32 slots & length",
     R4D_PRIO_ONLY, cDsaTokenSelect, r4d_rad_dsa_token_select, nullptr, nullptr, nullptr, r4d_shape_dsa_token_select),
+ROW_DEV_NOTUNE("dsa_token_score_fp8_h4", "dsa_token_score", "attn",
+    "weighted FP8 token indexer scoring at 4 heads: four query rows x four heads per WMMA tile, key tiles shared by the tiles of a block",
+    "heads 4, n=128; causal remote range before window",
+    "fp8_e4m3 q & paged u8 cache, f32 scales & gates, f32 score",
+    R4D_PRIO_ONLY + 1, cDsaTokenScoreH4, r4d_rad_dsa_token_score_h4, nullptr, nullptr, nullptr, r4d_shape_dsa_token_score),
+ROW_DEV_NOTUNE("dsa_token_select_nemo_i32", "dsa_token_select", "attn",
+    "deterministic top-2048 token selection, batched compaction (window 0)",
+    "topk 2048, window 0, block_size>=1; causal remote union window",
+    "f32 scores, i32 tables & positions, i32 slots & length",
+    R4D_PRIO_ONLY + 1, cDsaTokenSelectNemo, r4d_rad_dsa_token_select_nemo, r4d_rad_dsa_token_select_nemo_scratch, nullptr, nullptr, r4d_shape_dsa_token_select),
 ROW_DEV_NOTUNE("mqa_attn_sparse_h256_bf16", "mqa_attn_sparse", "attn",
     "sparse MQA over per-row token slots, distinct K and V, no positions: 16 heads a workgroup on WMMA over 16-key LDS tiles; split over the slot list at <= 16 rows",
     "head_dim=256, one K/V head [K | V] (kv_store at n_head_kv 1), heads 1..64, block_size>=1",
@@ -4491,6 +4629,12 @@ ROW_DEV_NOTUNE("attn_dense_h96_bf16", "attn_dense", "attn",
     D_6,
     R4D_PRIO_ONLY, cAttnDenseH96, r4d_rad_attn_dense),
 
+ROW_DEV_NOTUNE("attn_dense_h160_bf16", "attn_dense", "attn",
+    D_9,
+    "head_dim 160, multi-head (no GQA), q/k/v/o at their own token pitches (column slices of a fused projection allowed)",
+    D_6,
+    R4D_PRIO_ONLY, cAttnDenseH160, r4d_rad_attn_dense),
+
 ROW_DEV_NOTUNE("attn_dense_h256_bf16", "attn_dense", "attn",
     D_9,
     "head_dim 256, multi-head (no GQA), q/k/v/o at their own token pitches (column slices of a fused projection allowed), sequences past the small kernel's 32-row LDS bound",
@@ -4560,20 +4704,6 @@ ROW_DEV_NOTUNE("gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
     "head_k 128, head_v a multiple of 32 up to 128, householder 2..4, blocks of 64 steps (any `chunk` is served), varlen",
     "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state; the state's WMMA products as bf16 hi + lo pairs, the split form's weights too (three products a k step); scratch about 1 KB a (token, head) at householder 3, 52 MB at 24 heads and 2048 tokens",
     R4D_PRIO_ONLY, cGdpChunk, r4d_rad_gdp_chunk, r4d_rad_gdp_chunk_scratch),
-
-ROW_DEV_NOTUNE("gdp_o_norm_bf16", "gdp_o_norm", "gdn",
-    "the GDP output gate in one pass: o * silu(z), the RMS over a head's head_v (squares summed in order from LDS, libref's), the f32 gain, one rounding",
-    "any heads, head_v up to 1024; head_v / 8 lanes of eight columns a head when that is a power of two up to 32 and the rows are 16-byte aligned, else one wave a head",
-    "bf16 z/o/y, f32 gain, f32 arithmetic; silu's exp is libref's (double, rounded to f32); bit-identical to libref",
-    R4D_PRIO_ONLY, cGdpONorm, r4d_rad_gdp_o_norm),
-
-/* ple_conv at 4 taps and dilation 1 (the GDP, KDA and RDA mixers' short convolution). Other
- * widths and dilations (Qwen4-Exp's PLE at dilation 3) stay libgeneric's ple_conv_bf16. */
-ROW_DEV_NOTUNE("ple_conv_w4_bf16", "ple_conv", "norm",
-    "depthwise causal conv, 4 taps, dilation 1, silu, optional residual add; eight channels a thread with a three-row shift register over a 32-token tile, the rolling window written back from tile 0",
-    "width 4, dilation 1; prefill (has_init) and decode/verify (num_accepted) windows; any n (eight channels a thread when n, the row pitches and bases allow 16-byte access)",
-    "bf16 activations, weights and conv state; i32 cu, slots, has_init and num_accepted; bit-identical to libref",
-    R4D_PRIO_ONLY, cPleConvW4, r4d_rad_ple_conv_w4),
 
 ROW_DEV_NOTUNE("gdn_kkt_solve_k128_c64_bf16", "gdn_kkt_solve", "gdn",
     "gdn chunk preamble: A = (I + strict_lower(diag(beta) K K^T e^dg))^-1, gram never in HBM",
@@ -4697,13 +4827,13 @@ ROW_DEV_NOTUNE("hc_read_e4m3", "hc_read", "norm",
     R4D_PRIO_ONLY, cHcReadE4m3, r4d_rad_hc_read, r4d_rad_hc_read_scratch, r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3, r4d_shape_hc_read, r4d_rad_unrelayout_hc_e4m3),
 
 ROW_DEV_NOTUNE("hc_write_read_bf16", "hc_write_read", "norm",
-    "the previous connection's hc_write folded into hc_read_bf16's first launch: one launch fewer a connection at decode",
+    "the previous connection's hc_write and hc_read_bf16 in one op, in the read's kernels and bytes: the write folded into kernel A where the read's rule picks a per-row form (one launch fewer), in front of decode forms G and S and the tiled forms",
     "any M; n a multiple of 128 and at most 7552; hc 2..4; any lowrank; group 0 or 128",
     "as hc_read_bf16, plus bf16 inj_prev",
     R4D_PRIO_ONLY, cHcRead, r4d_rad_hc_write_read, r4d_rad_hc_read_scratch, nullptr, nullptr, r4d_shape_hc_write_read),
 
 ROW_DEV_NOTUNE("hc_write_read_e4m3", "hc_write_read", "norm",
-    "the previous connection's hc_write folded into hc_read_e4m3's first launch: one launch fewer a connection at decode",
+    "the previous connection's hc_write and hc_read_e4m3 in one op, in the read's kernels and bytes: the write folded into kernel A where the read's rule picks a per-row form (one launch fewer), in front of decode forms G and S and the tiled forms",
     "any M; n a multiple of 512 and at most 7552; hc 2..4; lowrank a multiple of 64 up to 512; group 0 or 128",
     "as hc_read_e4m3, plus bf16 inj_prev",
     R4D_PRIO_ONLY, cHcReadE4m3, r4d_rad_hc_write_read, r4d_rad_hc_read_scratch, r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3, r4d_shape_hc_write_read, r4d_rad_unrelayout_hc_e4m3),
@@ -4807,11 +4937,6 @@ ROW_DEV("ar_oneshot_4rank_exact", "all_reduce", "ar",
     "exactly 4 ranks, all peer-accessible; one scratch slot per (parity, source rank); in place; cudagraph-safe",
     D_14,
     R4D_PRIO_AR_ONESHOT, cArExact4, ROW(tAr), nullptr, r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_4rank_exact, nullptr, nullptr, nullptr, r4d_shape_all_reduce),
-ROW_DEV("ar_oneshot2_4rank_exact", "all_reduce2", "ar",
-    D_22,
-    "exactly 4 ranks, all peer-accessible; two messages through one one-shot (one slot per (parity, source rank) holds both); in place; the instance holds the largest pair whole; cudagraph-safe",
-    D_14,
-    R4D_PRIO_AR_ONESHOT, cArExact4, ROW(tAr), nullptr, r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot2_4rank_exact, nullptr, nullptr, nullptr, r4d_shape_all_reduce2),
 
 /* ---- Six-rank collectives and cyclic sparse6 expert GEMMs. */
 { "ar_twoshot_6rank_exact", "all_reduce", "ar",
@@ -4956,6 +5081,24 @@ ROW_DEV("gemm_bf16_nt_tiled", "gemm_nt", "gemm",
     "bf16 A / W / C, fp32 accumulate. BYTE-IDENTICAL to gemm_bf16_nt_m64: the same WMMA sequence a tile and the same split count, the slices summed in the same order from 0.f",
     R4D_PRIO_GEMM_BF16_TILED, cGemmNtTiled, ROW(tGemmBf16Tiled), nullptr, nullptr, nullptr, r4d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr, r4d_shape_gemm_nt),
 
+ROW_DEV("gemm_bf16_nt_f32_m16", "gemm_nt_f32", "gemm",
+    "skinny GEMM C[M,N] = A[M,K] @ W[N,K]^T with f32 output, 16x16x16 WMMA split-K reduced in LDS",
+    "M <= 16; K divisible by SK and K/SK by 256; bf16 A / W, f32 C",
+    "bf16 A / W, fp32 accumulate and f32 C, deterministic reduction",
+    R4D_PRIO_GEMM_M16, cGemmNtF32M16, ROW(tGemmSkinny), r4d_tune_valid_gemm, nullptr, nullptr, r4d_rad_gemm_bf16_m16, nullptr, nullptr, nullptr, r4d_shape_gemm_nt_f32),
+
+ROW_DEV("gemm_bf16_nt_f32_m64", "gemm_nt_f32", "gemm",
+    "skinny GEMM C[M,N] = A[M,K] @ W[N,K]^T with f32 output, 16x16x16 WMMA split-K reduced in LDS",
+    "signed-int M, bounded row launches; K divisible by SK*16; bf16 A / W, f32 C",
+    "bf16 A / W, fp32 accumulate and f32 C, deterministic reduction",
+    R4D_PRIO_GEMM_SKINNY, cGemmNtF32M64, ROW(tGemmSkinny), r4d_tune_valid_gemm, nullptr, nullptr, r4d_rad_gemm_bf16_m64, nullptr, nullptr, nullptr, r4d_shape_gemm_nt_f32),
+
+ROW_DEV("gemm_bf16_nt_f32_tiled", "gemm_nt_f32", "gemm",
+    "the same f32-output GEMM at prefill row counts: eight waves a block over an LDS-staged 64-deep K tile",
+    "64 < M <= INT_MAX; N >= 128; K%64; bounded row launches; bf16 A / W, f32 C",
+    "bf16 A / W, fp32 accumulate and f32 C. BYTE-IDENTICAL to gemm_bf16_nt_f32_m64",
+    R4D_PRIO_GEMM_BF16_TILED, cGemmNtF32Tiled, ROW(tGemmBf16Tiled), nullptr, nullptr, nullptr, r4d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr, r4d_shape_gemm_nt_f32),
+
 ROW_DEV_NOTUNE("gemm_bf16_nt_multi", "gemm_nt_multi", "gemm",
     "up to three gemm_nt over one or two activations at one M and K, one launch",
     "M >= 1; K%16; N0, N1, N2 runtime; bf16",
@@ -5073,6 +5216,18 @@ ROW_DEV_NOTUNE("gemm_i8a8_gated", "gemm_nt_q_gated", "gemm",
     "M <= 64; K a multiple of 128; N a multiple of 256; group 128; dtype i8a8h; act silu",
     "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), rotated int8 codes and f32 scales out; byte-identical to K-parallel gemm_i8a8 + gated_had_quant_i8g",
     R4D_PRIO_ONLY, cGemmNtQGatedI8, r4d_rad_gemm_i8a8_gated, r4d_rad_gemm_i8a8_gated_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
+
+ROW_DEV_NOTUNE("gemm_i8a8_quant_fp8", "gemm_nt_q_quant_fp8", "gemm",
+    "K-parallel int8 GEMM with fused per-32 E4M3 activation quantisation: a block per 32-column group runs KW waves on each 16-row half, reduces in LDS, rounds to bf16, takes the 32-column absmax via one cross-half lane exchange, and writes E4M3 codes and f32 scales (ue8m0 optional) with no global scratch or atomics",
+    "M <= 64; K a multiple of 128; N a multiple of 32; group 128; out_group 32; dtype i8a8h",
+    "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), E4M3 codes and f32 scales out (plus optional bf16 y); byte-identical to K-parallel gemm_i8a8 + quant_act_fp8",
+    R4D_PRIO_ONLY, cGemmNtQQuantFp8I8, r4d_rad_gemm_i8a8_quant_fp8, nullptr, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
+
+ROW_DEV_NOTUNE("gemm_i8a8_relu2_had_i8g", "gemm_nt_q_relu2_had_i8g", "gemm",
+    "K-parallel int8 GEMM with fused clamped relu^2 + FWHT-128 + int8 group-128 quantisation: a block per 16-column tile stages bf16(relu2_clamped(bf16(x))) to scratch and the 8th block of each 128-column group rotates and quantises into (q, scale)",
+    "M <= 64; K a multiple of 128; N a multiple of 128; group 128; dtype i8a8h",
+    "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), rotated int8 codes and f32 scales out (plus optional bf16 y); byte-identical to K-parallel gemm_i8a8 + relu2_clamped_had_quant_i8g",
+    R4D_PRIO_ONLY, cGemmNtQRelu2HadI8g, r4d_rad_gemm_i8a8_relu2_had_i8g, r4d_rad_gemm_i8a8_relu2_had_i8g_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
 
 ROW_DEV_NOTUNE("gemm_i8a8_tiled", "gemm_nt_q", "gemm",
     "the int8 prefill GEMM: a 128x128 tile with the iu8 WMMA and the weight's scale per row, eight a lane a tile in the fold",
@@ -5209,7 +5364,19 @@ ROW_DEV_NOTUNE("relu2_clamped_bf16", "relu2_clamped", "elem",
     "Mistral's clamped_relu2: max(limit tanh(x / limit), 0)^2, with `round` the clamp rounded to bf16 before the square (NemoChonk's routed experts), else one rounding (its shared expert and dense FFN)",
     "any M and n, each operand at its own row pitch; eight columns a thread at 16-byte pitches and bases, else one; a flat grid-stride launch, so a routed step's 10 x tokens rows need no second form",
     "bf16 in and out, f32 arithmetic (device tanhf: within one bf16 ulp of libref's)",
-    R4D_PRIO_ONLY, cRelu2Clamped, r4d_rad_relu2_clamped, nullptr, nullptr, nullptr, r4d_shape_relu2_clamped),
+    R4D_PRIO_ONLY, cRelu2Clamped, r4d_rad_relu2_clamped, nullptr, nullptr, nullptr, r4d_shape_unary),
+
+ROW_DEV_NOTUNE("relu2_clamped_quant_fp8_g32", "relu2_clamped_quant_fp8", "quant",
+    "fused clamped_relu2 + per-32 E4M3 activation quantiser (optional ue8m0 power-of-two scales and optional bf16 output) for MXFP4 routed experts",
+    "n a multiple of 32 and group 32; four 8-lane sub-groups per wave, flat grid-stride over (row, group_32)",
+    "bf16 in, E4M3 codes + f32 scale per (row, 32 columns), optional bf16 out; matches relu2_clamped + quant_act_fp8(group=32)",
+    R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_relu2_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_relu2_clamped_quant_fp8),
+
+ROW_DEV_NOTUNE("relu2_clamped_had_quant_i8g", "relu2_clamped_had_quant_i8g", "quant",
+    "fused clamped_relu2 + width-128 FWHT + per-128 int8 activation quantiser (optional unrotated bf16 output) for IQ8R shared and dense FFNs",
+    "n a multiple of 128 and group 128; one wave32 per 128-column group, zero LDS, flat grid-stride over (row, group_128)",
+    "bf16 in, int8 codes + f32 scale per (row, 128 columns), optional unrotated bf16 out; matches relu2_clamped + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cHadQuantActFp8, r4d_rad_relu2_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_relu2_clamped_had_quant_i8g),
 
 ROW_DEV_NOTUNE("wres_read_bf16", "wres_read", "norm",
     "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k over the packed streams, f32 sum in stream order, one rounding",
@@ -5217,17 +5384,47 @@ ROW_DEV_NOTUNE("wres_read_bf16", "wres_read", "norm",
     "bf16 streams and output, f32 or bf16 logits, f32 arithmetic",
     R4D_PRIO_ONLY, cWres, r4d_rad_wres_read, nullptr, nullptr, nullptr, r4d_shape_wres_read),
 
+ROW_DEV_NOTUNE("wres_read_had_quant_i8g", "wres_read_had_quant_i8g", "quant",
+    "fused wide-residual read + RMSNorm + width-128 FWHT + per-128 int8 quantiser (optional unrotated bf16 output)",
+    "n a multiple of 128, streams 1..8, group 128; register-cached single read of streams for n <= 4096 with 32B LDS",
+    "bf16 streams, f32/bf16 logits and gain, int8 codes + f32 scale per (row, 128 columns), optional unrotated bf16 out",
+    R4D_PRIO_ONLY, cWresHadQuantI8g, r4d_rad_wres_read_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_wres_read_had_quant_i8g),
+
+ROW_DEV_NOTUNE("wres_read_had_quant_i8g_dual", "wres_read_had_quant_i8g_dual", "quant",
+    "two fused wide-residual read + RMSNorm + width-128 FWHT + per-128 int8 quantiser ports sharing one read of the wide-residual streams",
+    "n a multiple of 128, streams 1..8, group 128; single read of streams for both ports with 64B LDS",
+    "bf16 streams, f32/bf16 logits and gains, two sets of int8 codes + f32 scales + optional unrotated bf16 out; byte-identical to two wres_read_had_quant_i8g ops",
+    R4D_PRIO_ONLY, cWresHadQuantI8g, r4d_rad_wres_read_had_quant_i8g_dual, nullptr, nullptr, nullptr, r4d_shape_wres_read_had_quant_i8g_dual),
+
+ROW_DEV_NOTUNE("gdp_gate_norm_had_quant_i8g", "gdp_gate_norm_had_quant_i8g", "quant",
+    "fused GDP output tail: silu(z)*o in f32, per-64-dim head RMSNorm, per-channel gain, single bf16 round, FWHT128, and per-128 int8 quantiser",
+    "n a multiple of 128, head_dim 64, group 128; one wave32 per 2 heads (128 cols), zero LDS",
+    "bf16 z and o, f32/bf16 gain, int8 codes + f32 scale per (row, 128 columns), optional unrotated bf16 out",
+    R4D_PRIO_ONLY, cGdpGateNormHadQuantI8g, r4d_rad_gdp_gate_norm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_gdp_gate_norm_had_quant_i8g),
+
 ROW_DEV_NOTUNE("wres_write_bf16", "wres_write", "norm",
     "NemoChonk's wide-residual write port, in place: s_k = round(round(s_k gamma_k) + U beta_k), U = u or round(u + u2), the coefficients from the write and retention logits rounded to bf16",
     "any M and n, streams 1..8, optional u2; eight columns a thread at 16-byte pitches",
     "bf16 branch outputs and streams, f32 or bf16 logits, f32 arithmetic",
     R4D_PRIO_ONLY, cWres, r4d_rad_wres_write, nullptr, nullptr, nullptr, r4d_shape_wres_write),
 
-ROW_DEV_NOTUNE("wres_write_read_rmsnorm_bf16", "wres_write_read_rmsnorm", "norm",
-    "a NemoChonk wide-residual junction in one pass: the write port (optional), then one or two read ports and their RMS norms, the streams read once",
-    "any M, n <= 8192, streams 1..8, the optional write, u2 and second port; one workgroup a row, a thread an eight-column chunk (16-byte loads at 16-byte pitches and bases, else one column at a time), the sum of squares as libref's 1024-lane butterfly",
-    "bf16 streams, branch outputs and outputs, f32 or bf16 logits, f32 gains, f32 arithmetic; the coefficients from libref's exp; bit-identical to libref",
-    R4D_PRIO_ONLY, cWresWrn, r4d_rad_wres_write_read_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_wres_write_read_rmsnorm),
+ROW_DEV_NOTUNE("router_sigmoid_topk_f32", "router_sigmoid_topk", "moe",
+    "RDNA4 DPP sigmoid correction-bias routing, one wave32 per row",
+    "single group, experts <= 512, top_k <= 32",
+    "f32 logits, bias and weights; i32 ids",
+    R4D_PRIO_ONLY, cRouterSigmoid, r4d_rad_router_sigmoid_topk, nullptr, nullptr, nullptr, r4d_shape_router_sigmoid_topk),
+
+ROW_DEV_NOTUNE("router_sigmoid_topk_scatter_f32", "router_sigmoid_topk_scatter", "moe",
+    "RDNA4 DPP sigmoid correction-bias routing, stable counting sort and optional ungated shared gate in one launch",
+    "single group, experts <= 512, top_k <= 32, M*top_k <= 1024",
+    "f32 logits, bias and weights; i32 ids, sorted slots, offsets, counts and optional inverse; bf16 gate",
+    R4D_PRIO_ONLY, cRouterSigmoidScatter, r4d_rad_router_sigmoid_topk_scatter, nullptr, nullptr, nullptr, r4d_shape_router_sigmoid_topk_scatter, nullptr, r4d_fuse_router_sigmoid_topk_scatter),
+
+ROW_DEV("router_sigmoid_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatter", "moe",
+    "bf16 router GEMM (f32 logits), RDNA4 DPP sigmoid correction-bias routing and stable counting sort in one launch -- the last workgroup of the GEMM ranks and sorts",
+    "M <= 64 and M*top_k <= 1024; n_expert <= 512, top_k <= min(n_expert, 32); K a multiple of 16",
+    "bf16 activation and router weight, optional f32 bias; f32 logits and weights, i32 ids, sorted slots, offsets, counts and optional inverse out",
+    R4D_PRIO_ONLY, cRouterSigmoidGemmTopkScatter, NOTUNE, r4d_rad_router_sigmoid_gemm_topk_scatter_init, r4d_rad_router_sigmoid_gemm_topk_scatter_fini, r4d_rad_router_sigmoid_gemm_topk_scatter, nullptr, nullptr, nullptr, r4d_shape_router_sigmoid_gemm_topk_scatter),
 
 ROW_DEV("router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
     "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup of the GEMM ranks -- and optionally the shared expert's one-column gate beside it",
@@ -5252,6 +5449,12 @@ ROW_DEV_NOTUNE("moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
     "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, a_group 128 or 32",
     "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
     R4D_PRIO_ONLY, cMoeMx, r4d_rad_moe_mxfp4, nullptr, r4d_rad_layout_moe_mxfp4, nullptr, r4d_shape_moe_mxfp4),
+
+ROW_DEV_NOTUNE("moe_mxfp4_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
+    "fused canonical MXFP4 grouped GEMM + clamped relu^2 + per-32 E4M3 activation quantisation across both decode (small/expert-major) and prefill (P64/pipelined), reusing K-loop LDS to avoid intermediate bf16 DRAM traffic and relu2_clamped_quant_fp8 launches",
+    "N multiple 32, K multiple 128, group 128, parts 1, out_group 32, n_expert 2..512, a_order token, dtype mxfp4a8, a_group 128 or 32",
+    "E2M1 and E8M0 weights, E4M3 activations and f32 scales; E4M3 codes [T, N] and f32 scales [T, N/32] out (ue8m0 optional); byte-identical to moe_gemm_mxfp4a8 followed by relu2_clamped_quant_fp8",
+    R4D_PRIO_ONLY, cMoeMxRelu2Fp8, r4d_rad_moe_mxfp4_relu2_fp8, nullptr, r4d_rad_layout_moe_mxfp4, nullptr, shape_moe_mxfp4_relu2_fp8),
 
 ROW_DEV_NOTUNE("moe_gemm_w4a8", "moe_gemm_q", "moe",
     "grouped FOUR-BIT GEMM: signed I4 in 16-column/64-K fragment tiles, loaded directly into WMMA registers for one-token routing or staged through LDS otherwise; codebook formats keep row-major packed nibbles expanded to E4M3, with the fp8 kernel's WMMA arithmetic",
@@ -5334,13 +5537,13 @@ ROW_DEV_NOTUNE("quant_act_fp8", "quant_act_fp8", "quant",
     "per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation",
     "n a multiple of 4 -- a lane owns four columns, so the store is one dword and the wave's is 128 contiguous bytes; group 128, the weight's scale group, not a knob; a ragged last group is written zero-padded",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 128 columns)",
-    R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r4d_shape_quant_act_fp8_op),
+    R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r4d_shape_quant_act_fp8),
 
 ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
     "per-(row, 32-column) symmetric E4M3 quantisation (mxfp8) of a bf16 activation",
     "n a multiple of 32, group 32; supports ue8m0=1 for power-of-two ceil E8M0 scaling",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
-    R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r4d_shape_quant_act_fp8_op),
+    R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r4d_shape_quant_act_fp8),
 
 /* The rotated twin, for the four-bit expert weight only. At E4M3 a rotation is slightly worse
  * (four exponent bits already carry the outliers it removes); at four bits, sixteen levels spent
@@ -5457,6 +5660,12 @@ ROW_DEV_NOTUNE("gated_quant_fp8", "gated_quant_fp8", "quant",
     "n a multiple of 4; the gated operand is [M][2n], gate then up; no reduction across the row, so no barrier; group 128; strides in elements",
     "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
     R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_gated_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_gated_quant_fp8),
+
+ROW_DEV_NOTUNE("gated_quant_fp8_g32", "gated_quant_fp8", "quant",
+    "gated_quant_fp8 at group 32 (silu, sigmoid or situ with optional gate_cap/up_cap and ue8m0 scales) for MXFP8 expert inputs",
+    "n a multiple of 32 and group 32; four 8-lane sub-groups per wave",
+    "bf16 in, E4M3 out with an f32 scale per (row, 32 columns) and an optional bf16 out; byte-identical to gated product + quant_act_fp8(group=32)",
+    R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_gated_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8),
 
 /* The rotated E4M3 twin, used by rotated codebook down projections. */
 ROW_DEV_NOTUNE("gated_had_quant_fp8", "gated_had_quant_fp8", "quant",
@@ -5603,12 +5812,6 @@ ROW_DEV("ar_rmsnorm_bf16", "ar_rmsnorm", "norm",
     "bf16 in and out; the reduced sum rounded to bf16 as the standalone exact all-reduce stores it, the residual add rounded and stored as `add` does, and the norm taken of the stored row at rmsnorm_bf16's width -- byte-identical to all_reduce + add + rmsnorm",
     R4D_PRIO_ONLY, cArRmsNorm, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm, nullptr, r4d_fuse_ar_rmsnorm),
 
-ROW_DEV("ar_wres_write_read_rmsnorm_bf16", "ar_wres_write_read_rmsnorm", "norm",
-    "the two-rank exact all-reduce of a branch output and NemoChonk-Nano's wide-residual junction that always follows it, in one kernel: a block pushes its rows, hands off once, reduces them into x and runs the junction's row body over them",
-    "exactly 2 ranks; the exact wire only; n a multiple of 8 (at most 8192) and x unpitched, because x is the message and a block pushes its rows as 16B words; a block owns whole ROWS, so the block count is clamped to M; streams 1..8; u2, the second port and its operands optional as in wres_write_read_rmsnorm",
-    "bf16 in and out; x the standalone exact all-reduce's bytes, then the streams and every port's output wres_write_read_rmsnorm_bf16's over that x (the same row body, r4d_wres_wrn.h) -- byte-identical to all_reduce + wres_write_read_rmsnorm",
-    R4D_PRIO_ONLY, cArWresWrn, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_read_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_wres_write_read_rmsnorm, nullptr, r4d_fuse_ar_wres_write_read_rmsnorm),
-
 ROW_DEV("ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g", "quant",
     "the two-rank all-reduce and the residual add, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation that always follow it, in one kernel; the all-reduce's output is never read back",
     "exactly 2 ranks; n a multiple of 128 (a rotation block cannot straddle a row) and x unpitched; group 128; a block owns whole ROWS, so the block count is clamped to M; either wire, chosen by `wire` -- the rotated 6-bit payload pads a row's partial last 512-element chunk; residual and out_bf16 may be null",
@@ -5627,6 +5830,18 @@ ROW_DEV("ar_rmsnorm_had_quant_iq8r_4rank", "ar_rmsnorm_had_quant_i8g", "quant",
     "bf16 in, int8 out with an f32 scale per (row, 256 columns) and optional bf16 out; ascending-rank fp32 fold into x, byte-identical to all_reduce + rmsnorm_had_quant_iq8r",
     R4D_PRIO_ONLY, cArRmsNormHadQuantIq8r4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm_had_quant_i8g),
 
+ROW_DEV("ar_gather_rmsnorm_had_quant_i8g", "ar_gather_rmsnorm_had_quant_i8g", "quant",
+    "moe_gather, two-rank exact all-reduce, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation in one kernel",
+    "exactly 2 ranks; n a multiple of 128; top_k 1..64; group 128; exact wire only; optional out_bf16 and x_out",
+    "bf16 y_expert, f32/bf16 expert_w and norm gain, i32 sorted/inv; int8 codes and f32 scales out; byte-identical to moe_gather + exact all_reduce + rmsnorm_had_quant_i8g",
+    R4D_PRIO_ONLY, cArGatherRmsNormHadQuantI8g, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_gather_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_scratch, nullptr, nullptr, r4d_shape_ar_gather_rmsnorm_had_quant_i8g),
+
+ROW_DEV("ar_gather_rmsnorm_had_quant_iq8r", "ar_gather_rmsnorm_had_quant_i8g", "quant",
+    "ar_gather_rmsnorm_had_quant_i8g at IQ8R's 256-column scale group",
+    "exactly 2 ranks; n a multiple of 256; top_k 1..64; group 256; exact wire only; optional out_bf16 and x_out",
+    "bf16 y_expert, f32/bf16 expert_w and norm gain, i32 sorted/inv; int8 codes and f32 scales per 256 columns out",
+    R4D_PRIO_ONLY, cArGatherRmsNormHadQuantIq8r, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_gather_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_scratch, nullptr, nullptr, r4d_shape_ar_gather_rmsnorm_had_quant_i8g),
+
 ROW_DEV("ar_hc_write", "ar_hc_write", "norm",
     "the two-rank all-reduce and the gated residual's write that always follows it, in one kernel: h[s] += inj[s] * y over the reduced y",
     "exactly 2 ranks; n a multiple of 8 and y unpitched, because y is the message and a block pushes it as 16B words; the stream pitch a multiple of 8; hc 2..8; either wire, chosen by `wire` -- the rotated 6-bit payload additionally needs M*n to be a multiple of 64",
@@ -5638,6 +5853,24 @@ ROW_DEV("ar_hc_write_4rank", "ar_hc_write", "norm",
     "exactly 4 ranks, all peer-accessible; exact wire only; n a multiple of 8 and y unpitched, because y is the message and a block pushes it as 16B words; the stream pitch a multiple of 8; hc 2..8; the wide one-shot's handshake, slots and block partition, on an instance keyed by its own M bound -- the wide family's flag/seq/slot discipline is what lets it share a stream, or an instance where the keys agree, with the plain all-reduce; cudagraph-safe",
     "bf16 throughout; the sum in fp32 in ascending rank order and rounded to bf16 exactly as the four-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 value -- byte-identical to the pair it replaces",
     R4D_PRIO_ONLY, cArHcWrite4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_hc_write_4rank, nullptr, nullptr, nullptr, r4d_shape_ar_hc_write),
+
+ROW_DEV("ar_wres_write", "ar_wres_write", "norm",
+    "two-rank exact all-reduce of u (after optional local bf16 add u2) fused with NemoChonk's wide-residual write port in one kernel",
+    "exactly 2 ranks, peer-accessible; exact wire only; n a multiple of 8 and u/u2 unpitched, stream pitch a multiple of 8; streams 1..8; uses the exact one-shot handshake and coded push for large messages; cudagraph-safe",
+    "bf16 streams and branch inputs, f32 or bf16 logits; byte-identical to [add(u, u2),] exact all_reduce and wres_write",
+    R4D_PRIO_ONLY, cArWresWrite, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write, nullptr, nullptr, nullptr, r4d_shape_wres_write),
+
+ROW_DEV("ar_wres_write_read_had_quant_i8g", "ar_wres_write_read_had_quant_i8g", "quant",
+    "two-rank exact all-reduce of u (after optional local bf16 add u2) fused with NemoChonk's wide-residual write port and 1- or 2-port read + RMSNorm + width-128 FWHT + per-128 int8 quantisation in one launch",
+    "exactly 2 ranks, peer-accessible; exact wire only; n a multiple of 128 (<= 24576), u/u2 unpitched 16-byte aligned, stream pitch a multiple of 8; streams 1..8, group 128; register-preloaded decode/verify path (n <= 4096) and row-staged coded prefill (n % 256 == 0); cudagraph-safe",
+    "bf16 streams and branch inputs, f32 or bf16 logits and gains, int8 codes + f32 scales + optional unrotated bf16 out for 1 or 2 read ports; byte-identical to ar_wres_write followed by wres_read_had_quant_i8g or wres_read_had_quant_i8g_dual",
+    R4D_PRIO_ONLY, cArWresWriteReadHadQuantI8g, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_read_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_wres_write_read_had_quant_i8g),
+
+ROW_DEV("ar_wres_write_read_had_quant_iq8r", "ar_wres_write_read_had_quant_i8g", "quant",
+    "ar_wres_write_read_had_quant_i8g at IQ8R's 256-column scale group (each 128-column half rotated independently, one int8 scale per pair)",
+    "exactly 2 ranks, peer-accessible; exact wire only; n a multiple of 256 (<= 24576), streams 1..8, group 256; otherwise as ar_wres_write_read_had_quant_i8g",
+    "bf16 streams and branch inputs, f32 or bf16 logits and gains, int8 codes + f32 scales per (row, 256 columns) + optional unrotated bf16 out for 1 or 2 read ports",
+    R4D_PRIO_ONLY, cArWresWriteReadHadQuantIq8r, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_read_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_ar_wres_write_read_had_quant_i8g),
 
 ROW_DEV("ar_gather_hc_write", "ar_gather_hc_write", "norm",
     "moe_gather folded in front of ar_hc_write: each block sums its words' tokens back from the routed experts' rows, keeps the result as its message, and then reduces and writes exactly as ar_hc_write does",
@@ -6427,7 +6660,7 @@ extern "C" int rad_kernel_chain(int i) {
                 "add_rmsnorm_bf16",
                 "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
-        "gemm_i8a8_multi_m16", "gemm_i8a8_gated",
+        "gemm_i8a8_multi_m16", "gemm_i8a8_gated", "gemm_i8a8_quant_fp8", "gemm_i8a8_relu2_had_i8g",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
          * in (below, beside the trellis GEMMs they feed); the other two stay out: a quantiser
@@ -6436,6 +6669,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_iq8r_nt_m16", "had_quant_act_iq8r", "rmsnorm_had_quant_iq8r",
         "gated_had_quant_iq8r", "gate_had_quant_iq8r",
         "gemm_bf16_nt_m16", "gemm_bf16_nt_m64",
+        "gemm_bf16_nt_f32_m16", "gemm_bf16_nt_f32_m64",
         /* ...and its biased form (gemm_nt_bias at decode heights) */
         "gemm_bf16_nt_bias_m64",
         /* Ming-3.0-tts's frame: the flow head's rotary and attention, and the talker's windowed
@@ -6449,7 +6683,6 @@ extern "C" int rad_kernel_chain(int i) {
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",
         "ar_oneshot_3rank_exact", "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
-        "ar_oneshot2_4rank_exact",
         /* the two-rank one-shot at a decode-sized message, and the rotated wire's row for the
          * messages under its size floor, which the exact kernel carries */
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
@@ -6470,20 +6703,22 @@ extern "C" int rad_kernel_chain(int i) {
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
+        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",
         "gdn_conv_recurrent_update_had_tree_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
-        "ar_hc_write", "ar_gather_hc_write",
+        "ar_hc_write", "ar_gather_hc_write", "ar_wres_write",
+        "ar_wres_write_read_had_quant_i8g", "ar_wres_write_read_had_quant_iq8r",
+        "ar_gather_rmsnorm_had_quant_i8g", "ar_gather_rmsnorm_had_quant_iq8r",
         /* ...and the four-rank exact pair (r4d_ar_oneshot_Nrank_exact.hip), at up to 32 rows: their
          * one-shot and register forms chain; the gather's inverse-table form stays plain */
         "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
         /* the routed GEMM's other formats at decode heights (r4d_moe.hip's decode band, the
          * sorted operand's down kernel among them) */
-        "moe_gemm_w4a8", "moe_gemm_w4a8_mod4",
+        "moe_gemm_w4a8", "moe_gemm_w4a8_mod4", "moe_gemm_mxfp4a8", "moe_mxfp4_relu2_fp8",
         "moe_gemm_i8a8", "moe_gemm_i8a8_gated", "moe_gemm_i8a8_mod4", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
         /* the sparse-attention layers' selection: the pages' work list and tail store, the block
          * keys, the WMMA score, the per-query select (its split forms stay plain), and the
@@ -6521,6 +6756,12 @@ extern "C" int rad_kernel_chain(int i) {
          * the rotary table, the n-gram block's gate, convolution and sum */
         "hc_enter_bf16", "rope_table_f32",
         "add_bf16", "mul_bf16",
+        "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
+        "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual", "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
+        "gdp_update_k128_bf16",
+        "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_fp8ds",
+        "dsa_index_store_fp8", "dsa_token_score_fp8_h4", "dsa_token_select_nemo_i32",
+        "dsa_quant_pow2_e4m3", "kv_store_fp8ds",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, the 128-wide q|k|v
          * norm and rotation, and its decode attention and merge at two query heads a KV head */
         "gelu_mul_bf16", "kv_store_bf16", "qkv_norm_rope_h128_bf16", "attn_decode_h128_gqa2_bf16kv",
@@ -6559,6 +6800,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_rel_h128_gqa8_bf16kv", "attn_rel_h128_gqa8_i8kv",
         "gemm_nt_f32_bf16",
         "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32",
+        "router_sigmoid_gemm_topk_scatter_bf16",
         "loop_ctl_bf16", "loop_ctl_blend_bf16", "plane_copy_bf16",
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
@@ -6574,33 +6816,6 @@ extern "C" int rad_kernel_chain(int i) {
         "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16",
         "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
         "idx_score_bf16", "dfly_sel_i32", "gate_mul_bf16", "had_quant_act_i8g",
-        /* NemoChonk-Nano's (mistrallarge5) decode pass, the rows only it issues: the clamped
-         * relu^2, the wide-residual junction, the GDP recurrent update and its gated norm (their
-         * decode and verify launches; prefill stays plain). Chained on two R9700 (TP2, vision
-         * tower in host memory), the step went from 13.52 to 12.76 ms without a drafter. The rows
-         * it shares with other plugins follow below, each with its measurement. */
-        "relu2_clamped_bf16", "wres_write_read_rmsnorm_bf16",
-        "gdp_update_k128_bf16", "gdp_o_norm_bf16",
-        /* ...and its sparse-attention layers' query quantiser and attention (the indexer's rows,
-         * which ERNIE 5.5 issues too, below) */
-        "dsa_quant_pow2_e4m3", "mqa_attn_sparse_h256_bf16",
-        /* ...and the two-rank all-reduce fused with the junction behind it */
-        "ar_wres_write_read_rmsnorm_bf16",
-        /* ...and the rows it shares with ERNIE 5.5 (the SDSA cache store, the indexer's store,
-         * score and top-k) and with every routed model (the MoE scatter's small form; the general
-         * form stays plain). Measured on R9700s, greedy text unchanged: NemoChonk-Nano TP2 spec 3
-         * coupled 134.52 -> 135.89 tok/s; ERNIE 5.5 IQ3RS TP4 on these libr4d rows, spec 7
-         * adaptive 198.8 -> 205.6, spec 0 bit-identical; Qwen3.8-Flash-Next IQ5R TP2 (scatter)
-         * 143.34 -> 143.50. ple_conv_w4_bf16 (+0.22 ms a NemoChonk step: its waiting blocks sit
-         * beside the gdp_in GEMM) measured slower chained and stays out. */
-        "kv_store_fp8ds", "moe_scatter_i32",
-        "dsa_index_store_fp8", "dsa_token_score_fp8", "dsa_token_select_i32",
-        /* The MXFP4 experts at one or two token rows: the expert-major form on its compact grid
-         * (a row of blocks a live expert, not one for each of the window's experts) and both
-         * decode forms chained. NemoChonk-Nano spec 0: TP4 113.3 -> 115.9 tok/s, TP2 77.8 ->
-         * 82.0; spec 3 coupled (verify stays plain) TP4 195.6 -> 195.5, TP2 135.9 -> 137.5;
-         * greedy tokens unchanged. */
-        "moe_gemm_mxfp4a8",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -6629,7 +6844,9 @@ extern "C" int rad_kernel_chain(int i) {
      * these two: the other collectives' twins have not been run chained through the mailbox. */
     static const char* const kChainedHostTwins[] = {
         "ar_oneshot_3rank_exact_host", "ar_mhc_post_3rank_host", "ar_hc_write_host",
-        "ar_gather_hc_write_host"
+        "ar_gather_hc_write_host", "ar_wres_write_host",
+        "ar_wres_write_read_had_quant_i8g_host", "ar_wres_write_read_had_quant_iq8r_host",
+        "ar_gather_rmsnorm_had_quant_i8g_host", "ar_gather_rmsnorm_had_quant_iq8r_host"
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -6661,7 +6878,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_nt_ggml_qk256_gemv", "gemm_nt_ggml_qk32_gemv", "logits_gemm_ggml_qk256_gemv",
         "logits_gemm_ggml_qk32_gemv", "moe_gemm_ggml_qk256_gemv", "moe_gemm_ggml_qk32_gemv",
         /* the MoE scatter (small form only; the general form stays plain), the scored router */
-        "moe_scatter_inv_i32", "router_scored_topk_f32", "router_scored_topk_vl_f32",
+        "moe_scatter_i32", "moe_scatter_inv_i32", "router_scored_topk_f32", "router_scored_topk_vl_f32",
         /* the indexer's score and top-k */
         "ds41_index_score_d128_bf16", "ds41_index_topk",
     };
@@ -6699,8 +6916,10 @@ extern "C" int rad_kernel_collective(int i) {
      * reduce is fused with the phase-2 push); the 3- and 8-rank entries pass no gate and answer
      * 1, but for the mHC collapse at three ranks, which is the four-rank launch. */
     static const RadLaunchFn kReleasing[] = {
-        r4d_rad_ar_hc_write, r4d_rad_ar_gather_hc_write,
-        r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_oneshot2_4rank_exact, r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_twoshot_4rank_exact,
+        r4d_rad_ar_hc_write, r4d_rad_ar_gather_hc_write, r4d_rad_ar_wres_write,
+        r4d_rad_ar_wres_write_read_had_quant_i8g,
+        r4d_rad_ar_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g,
+        r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_twoshot_4rank_exact,
         r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,
         r4d_rad_ar_rmsnorm_quant_i8_4rank, r4d_rad_ar_rmsnorm_ihc_junction_4rank,

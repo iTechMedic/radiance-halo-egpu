@@ -9,7 +9,7 @@
  *   dsa_token_select  (dsa_token_select_i32)      top 2048 at window 0, slot-identical
  *
  * Both plugins are dlopen'd and each row is found by name, so the device answer is the one the
- * engine would reach (16 heads, and the TP2 / TP4 cuts' 8 and 4). `--perf` also times the rows at decode (M = 1, 4) and prefill (M = 512,
+ * engine would reach. `--perf` also times the rows at decode (M = 1, 4) and prefill (M = 512,
  * 2048) shapes. Pass libr4d.so and libref.so; exits 77 when no gfx12 card is visible. */
 #include "rad_abi.h"
 #include "rad_internal.h"
@@ -122,16 +122,9 @@ struct Timer {
     hipEvent_t a, b;
     Timer() { hipcheck(hipEventCreate(&a)); hipcheck(hipEventCreate(&b)); }
     ~Timer() { (void)hipEventDestroy(a); (void)hipEventDestroy(b); }
-    /* 30 ms of device time at the launch first: from idle the card's clocks are down, and a
-     * burst of a few short launches is timed at them (see gdp_device_test's time_ms). */
     template <class F> double us(F&& f, int iters) {
-        hipcheck(hipEventRecord(a, nullptr));
-        for (float wms = 0.0f; wms < 30.0f;) {
-            for (int i = 0; i < 8; ++i) f();
-            hipcheck(hipEventRecord(b, nullptr));
-            hipcheck(hipEventSynchronize(b));
-            hipcheck(hipEventElapsedTime(&wms, a, b));
-        }
+        f();
+        hipcheck(hipDeviceSynchronize());
         hipcheck(hipEventRecord(a, nullptr));
         for (int i = 0; i < iters; ++i) f();
         hipcheck(hipEventRecord(b, nullptr));
@@ -545,81 +538,6 @@ void indexer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, i
 /* The libr4d row whose constraints hold for the block's geometry (rad_block_sdsa.h), by the
  * engine's own constraint_holds. Every op here has one libr4d row at its geometry, so the first
  * match is the one the selector resolves to. */
-/* dsa_token_score's tiled prefill form (64+ rows at 4, 8 or 16 heads) against its per-row form,
- * bit for bit: the same rows scored in bands of 32 (row_part), which the per-row kernel takes.
- * Three sequences, the boundaries inside the tiled form's token blocks, and rows past the last
- * sequence (-inf throughout). */
-void tiled_score_case(const KernelPlugin& r4d, int64_t H, int64_t window, bool perf) {
-    const RadKernelInfo* gs = r4d.row("dsa_token_score_fp8");
-    if (!gs) { report("tiled score", false, "row missing"); return; }
-    constexpr int64_t T = 224, band = 32, crow = IDX_D + 4;
-    const std::vector<int64_t> len = { 70, 80, 41 }, ctx = { 1500, 80, 3000 };  /* 191 live rows */
-    const int64_t seqs = (int64_t)len.size(), blocks = (3000 + BS - 1) / BS, cols = blocks * BS;
-    const int64_t pages = seqs * blocks + 1;
-    std::vector<uint8_t> cache((size_t)(pages * BS * crow), 0);
-    for (int64_t sl = 0; sl < pages * BS; ++sl) {
-        uint8_t* p = cache.data() + sl * crow;
-        for (int64_t d = 0; d < IDX_D; ++d) p[d] = rad_f32_to_fp8e4m3(std::clamp(nrm() * 100.0f, -448.0f, 448.0f));
-        const float sc = std::ldexp(1.0f, -(int)(sl % 5) - 6);
-        std::memcpy(p + IDX_D, &sc, 4);
-    }
-    std::vector<int32_t> bt((size_t)(seqs * blocks));
-    for (int64_t i = 0; i < seqs * blocks; ++i) bt[(size_t)i] = (int32_t)((i * 7 + 3) % pages);
-    std::vector<uint8_t> q((size_t)(T * H * IDX_D));
-    for (auto& v : q) v = rad_f32_to_fp8e4m3(std::clamp(nrm() * 100.0f, -448.0f, 448.0f));
-    std::vector<float> qs((size_t)(T * H)), gate((size_t)(T * H));
-    for (auto& v : qs) v = std::ldexp(1.0f, -(int)(rng() % 4) - 6);
-    for (auto& v : gate) v = rad_bf16_to_f32(rad_f32_to_bf16(nrm()));
-    std::vector<int32_t> pos((size_t)T, 0), cu = { 0 };
-    for (int64_t sq = 0, r = 0; sq < seqs; ++sq) {
-        for (int64_t i = 0; i < len[(size_t)sq]; ++i, ++r)
-            pos[(size_t)r] = (int32_t)(ctx[(size_t)sq] - len[(size_t)sq] + i);
-        cu.push_back(cu.back() + (int32_t)len[(size_t)sq]);
-    }
-    std::vector<float> nan0((size_t)(T * cols), std::nanf(""));
-    Dbuf dq(q), dqs(bytes(qs)), dg(bytes(gate)), dc(cache), dbt(bytes(bt)), dp(bytes(pos)),
-        dcu(bytes(cu)), dfull(bytes(nan0)), dband(bytes(nan0));
-    auto tens = [&](int64_t rows, uint8_t* o) {
-        RadTensor none{};
-        return std::vector<RadTensor>{
-            tensor(dq.p, RAD_F8E4M3, { T * H, IDX_D }), tensor(dqs.p, RAD_F32, { T * H, 1 }),
-            tensor(dg.p, RAD_F32, { T, H }), tensor(dc.p, RAD_U8, { pages, 1, BS, crow }),
-            tensor(dbt.p, RAD_I32, { seqs, blocks }), tensor(dp.p, RAD_I32, { T }),
-            tensor(dcu.p, RAD_I32, { seqs + 1 }), tensor(o, RAD_F32, { rows, cols }), none };
-    };
-    auto params = [&](int64_t M, int64_t part) {
-        std::vector<RadParam> ps = { pint("M", M), pint("n", IDX_D), pint("heads", H),
-                                     pint("window", window), pint("block_size", BS),
-                                     pint("seqs", seqs), pstr("dtype", "fp8_e4m3") };
-        if (part >= 0) ps.push_back(pint("row_part", part));
-        return ps;
-    };
-    int rc = run(gs, tens(T, dfull.p), params(T, -1));
-    for (int64_t pt = 0; pt < T / band && rc == RAD_OK; ++pt)
-        rc = run(gs, tens(band, dband.p + pt * band * cols * 4), params(band, pt));
-    hipcheck(hipDeviceSynchronize(), "sync");
-    const auto a = dfull.get(), b = dband.get();
-    size_t diff = 0, nans = 0;
-    for (size_t i = 0; i < (size_t)(T * cols); ++i) {
-        uint32_t x, y;
-        std::memcpy(&x, a.data() + i * 4, 4);
-        std::memcpy(&y, b.data() + i * 4, 4);
-        diff += x != y;
-        nans += std::isnan(((const float*)a.data())[i]);
-    }
-    std::string extra;
-    if (perf) {
-        Timer tm;
-        const auto t = tens(T, dfull.p);
-        const auto ps = params(T, -1);
-        extra = fmt("  %.1f us", tm.us([&] { run(gs, t, ps); }, 20));
-    }
-    report(fmt("dsa_token_score tiled == per-row, heads=%lld window=%lld, 3 seqs + 33 idle rows",
-               (long long)H, (long long)window),
-           rc == RAD_OK && diff == 0 && nans == 0,
-           fmt("rc=%d differing words %zu unwritten %zu%s", rc, diff, nans, extra.c_str()));
-}
-
 void selection_case(const KernelPlugin& r4d, const char* op, const char* want,
                     std::initializer_list<std::pair<const char*, long long>> ints,
                     std::initializer_list<std::pair<const char*, const char*>> strs) {
@@ -702,14 +620,6 @@ int main(int argc, char** argv) {
         { "prefill 512 rows at 2048 slots", 512, 16, 20000, true, {}, 1.0f, 64 },
         { "prefill 2048 rows at 2048 slots", 2048, 16, 40000, false, {}, 1.0f, 32 },
         { "prefill 2048 rows at 2048 slots", 2048, 16, 40000, true, {}, 1.0f, 32 },
-        /* The TP2 (8 heads) and TP4 (4 heads) cuts: a decode row, a decode batch and prefill. */
-        { "TP4 (4 heads) decode, 2048 slots", 1, 4, 8000, true, {} },
-        { "TP4 (4 heads) decode x4", 4, 4, 3000, true, { 15, 2048, 17, 0 } },
-        { "TP2 (8 heads) prefill 512 rows at 2048 slots", 512, 8, 20000, true, {}, 1.0f, 64 },
-        { "TP4 (4 heads) prefill 512 rows at 2048 slots", 512, 4, 20000, false, {}, 1.0f, 64 },
-        { "TP4 (4 heads) prefill 512 rows at 2048 slots", 512, 4, 20000, true, {}, 1.0f, 64 },
-        { "TP2 (8 heads) prefill 2048 rows at 2048 slots", 2048, 8, 40000, true, {}, 1.0f, 32 },
-        { "TP4 (4 heads) prefill 2048 rows at 2048 slots", 2048, 4, 40000, true, {}, 1.0f, 32 },
     };
     for (const auto& c : cases) mqa_case(r4d, ref, c, perf);
     mqa_identity_case(r4d);
@@ -719,8 +629,6 @@ int main(int argc, char** argv) {
     indexer_case(r4d, ref, 4, 3000, false);
     indexer_case(r4d, ref, 64, 2100, false);
     indexer_case(r4d, ref, 512, 6000, perf);
-    for (int64_t H : { 4, 8, 16 })
-        for (int64_t w : { 0, 7 }) tiled_score_case(r4d, H, w, perf && H == 4 && w == 0);
 
     std::printf("sdsa on the card: %d failure(s)\n", g_fails);
     return g_fails ? 1 : 0;

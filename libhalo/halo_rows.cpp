@@ -1160,6 +1160,12 @@ static const RadConstraint cAttnDenseH80[] = {
 static const RadConstraint cAttnDenseH96[] = {
     C_EQ("head_dim", 96), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
+/* head_dim 160 without GQA: Cohere Transcribe 2's conformer, eight heads of 160 over a 1280-wide
+ * encoder. Its attention is bidirectional over cu_seqlens segments, which is the same shape as the
+ * vision towers' at 80 and 96 and so runs the same instantiation. */
+static const RadConstraint cAttnDenseH160[] = {
+    C_EQ("head_dim", 160), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cAttnVit[] = {
     C_EQ("head_dim", 72), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
@@ -3666,6 +3672,12 @@ ROW_DEV_NOTUNE("attn_dense_h96_bf16", "attn_dense", "attn",
     D_11,
     HALO_PRIO_ONLY, cAttnDenseH96, halo_rad_attn_dense),
 
+ROW_DEV_NOTUNE("attn_dense_h160_bf16", "attn_dense", "attn",
+    D_14,
+    "head_dim 160, multi-head (no GQA), q/k/v/o at their own token pitches (column slices of a fused projection allowed)",
+    D_11,
+    HALO_PRIO_ONLY, cAttnDenseH160, halo_rad_attn_dense),
+
 ROW_DEV_NOTUNE("attn_dense_h256_bf16", "attn_dense", "attn",
     D_14,
     "head_dim 256, multi-head (no GQA), q/k/v/o at their own token pitches (column slices of a fused projection allowed), sequences past the small kernel's 32-row LDS bound",
@@ -4165,7 +4177,7 @@ ROW_DEV_NOTUNE("relu2_clamped_bf16", "relu2_clamped", "elem",
     "Mistral's clamped_relu2: max(limit tanh(x / limit), 0)^2, with `round` the clamp rounded to bf16 before the square (NemoChonk's routed experts), else one rounding (its shared expert and dense FFN)",
     "any M and n, each operand at its own row pitch; eight columns a thread at 16-byte pitches and bases, else one; a flat grid-stride launch, so a routed step's 10 x tokens rows need no second form",
     "bf16 in and out, f32 arithmetic (device tanhf: within one bf16 ulp of libref's)",
-    HALO_PRIO_ONLY, cRelu2Clamped, halo_rad_relu2_clamped, nullptr, nullptr, nullptr, halo_shape_relu2_clamped),
+    HALO_PRIO_ONLY, cRelu2Clamped, halo_rad_relu2_clamped, nullptr, nullptr, nullptr, halo_shape_unary),
 
 ROW_DEV("router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
     "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup of the GEMM ranks -- and optionally the shared expert's one-column gate beside it",
@@ -4279,7 +4291,7 @@ ROW_DEV_NOTUNE("quant_act_fp8", "quant_act_fp8", "quant",
     "per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation",
     "n a multiple of 4 -- a lane owns four columns, so the store is one dword and the wave's is 128 contiguous bytes; group 128, which is the WEIGHT scale's block width and therefore a property of the checkpoint rather than a knob; a ragged last group is written zero-padded",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 128 columns)",
-    HALO_PRIO_ONLY, cQuantActFp8, halo_rad_quant_act_fp8, nullptr, nullptr, nullptr, halo_shape_quant_act_fp8_op),
+    HALO_PRIO_ONLY, cQuantActFp8, halo_rad_quant_act_fp8, nullptr, nullptr, nullptr, halo_shape_quant_act_fp8),
 
 ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
     "per-(row, 32-column) symmetric E4M3 quantisation (mxfp8) of a bf16 activation",

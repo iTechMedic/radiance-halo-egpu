@@ -103,8 +103,6 @@ set(R4D_UNITS
   # NemoChonk-Nano's (mistrallarge5) elementwise ops: the clamped relu^2 between its expert GEMMs
   # and the wide residual's read and write ports.
   "r4d_nemochonk_elem_bf16|"
-  # Its two-rank exact all-reduce fused with the wide-residual junction behind it.
-  "r4d_ar_wres|"
   # The image generator: attention over a paged prefix plus the pass's own rows, the causal
   # head_dim-128 dense form and the 1152-wide decoder head; plus the sampler, adaptive norm,
   # implicit-GEMM convolution and pixel ops.
@@ -133,8 +131,6 @@ set(R4D_UNITS
   # NemoChonk's gated DeltaProduct: gdp_update (one wave a 32-row state slice) and gdp_chunk
   # (the WY block with its exact-operand products on the matrix cores).
   "r4d_gdp|"
-  # The rest of its mixer: the 4-tap conv and the output gate (gdp_o_norm).
-  "r4d_gdp_mixer|"
   # The hyper-connection gated residual (in place of pre-norm plus residual add). hc_read is two
   # launches behind one entry point: the mix depends on every column of the low-rank waist, so it
   # needs a grid-wide barrier.
@@ -155,6 +151,7 @@ set(R4D_UNITS
   "r4d_ar_gather_2rank|"
   "r4d_ar_gather_Nrank|"
   "r4d_ar_oneshot_2rank_exact|"
+  "r4d_ar_wres_i8g|"
   "r4d_ar_oneshot_2rank_wht6|"
   "r4d_ar_oneshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_exact|"
@@ -214,6 +211,7 @@ set(R4D_UNITS
   # Routed MoE: router, scatter, the grouped expert GEMM and gather, in one unit because
   # the other three only feed the GEMM.
   "r4d_moe|"
+  "r4d_router_sigmoid|"
   # Inkling 2 loop controller and plane-copy fusions (device-only).
   "r4d_inkling|"
   # The GEMMs over llama.cpp's native blocks (GGUF imports): gemm_nt_ggml, moe_gemm_ggml,

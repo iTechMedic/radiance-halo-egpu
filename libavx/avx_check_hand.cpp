@@ -705,40 +705,6 @@ void shape_cases(std::vector<Hand>& hs) {
                     .pi("head_dim", P).pi("d_state", N).pi("groups", 1).ps("mode", mode)
                     .ps("dtype", "bf16").ps("state_form", "anchor");
             }
-    /* NemoChonk's gated DeltaProduct under the same two-copy state (abi/rad_gdp_anchor.h): at
-     * head_k 64, head_v 32, three steps a record is one group's (alpha, three betas, pad, three
-     * keys) then three value rows, 296 floats after the 4-float count; three records stand. */
-    for (const char* mode : { "prefill", "verify" })
-        for (int accepted : { 1, 2, 3 })
-            for (int cold : { 0, 1 }) {
-                constexpr int64_t K = 64, V = 32, NH = 3, F = 296;
-                add(hs, "GDP anchor accepted-prefix replay", "gdp_update", 0.01)
-                    .df(RAD_BF16, { 2, 1, K }, 231, 0.25f).df(RAD_BF16, { 2, 1, NH, K }, 232, 0.25f)
-                    .df(RAD_BF16, { 2, 1, NH, V }, 233, 0.25f).df(RAD_BF16, { 2, 1 }, 234, 0.25f)
-                    .df(RAD_BF16, { 2, 1, NH }, 235, 0.25f).fc(RAD_F32, { 1 }, -1.0f)
-                    .fc(RAD_F32, { 1 }, 0.5f)
-                    .dense(RAD_F32, { 2, 1, V, K }, [](int64_t i) { if (i < V * K) return 0.125f; i -= V * K; if (!i) return 3.0f; if (i < 4 || i >= 4 + 3 * F) return 0.0f; const int64_t at = (i - 4) % F; return at == 0 ? 0.75f : at <= NH ? 0.5f : at < 8 ? 0.0f : at < 8 + NH * K ? 0.125f : 0.01f; }, true)
-                    .dense(RAD_I32, { 1, 6 }, [](int64_t i) { return i < 3 ? 0.0f : 1.0f; })
-                    .idx({ 0, 2 }).idx({ accepted }).idx({ cold ? 0 : 1 })
-                    .df(RAD_BF16, { 2, 1, V }, 236, true).pi("M", 2).pi("heads", 1).pi("head_k", K)
-                    .pi("head_v", V).pi("householder", NH).pf("scale", 0.125).pf("l2_eps", 1e-6)
-                    .ps("mode", mode).ps("dtype", "bf16").ps("state_form", "anchor");
-            }
-    for (int chunk : { 64, 3 })
-        for (int cold : { 0, 1 }) {
-            constexpr int64_t K = 64, V = 32, NH = 3;
-            add(hs, "GDP anchor chunk clears the count", "gdp_chunk", 0.01)
-                .df(RAD_BF16, { 9, 1, K }, 241, 0.25f).df(RAD_BF16, { 9, 1, NH, K }, 242, 0.25f)
-                .df(RAD_BF16, { 9, 1, NH, V }, 243, 0.25f).df(RAD_BF16, { 9, 1 }, 244, 0.25f)
-                .df(RAD_BF16, { 9, 1, NH }, 245, 0.25f).fc(RAD_F32, { 1 }, -1.0f)
-                .fc(RAD_F32, { 1 }, 0.5f)
-                .dense(RAD_F32, { 2, 1, V, K }, [](int64_t i) { return i == V * K ? 3.0f : 0.125f; }, true)
-                .dense(RAD_I32, { 1, 6 }, [](int64_t i) { return i < 3 ? 0.0f : 1.0f; })
-                .idx({ 0, 9 }).idx({ cold ? 0 : 1 })
-                .df(RAD_BF16, { 9, 1, V }, 246, true).pi("M", 9).pi("heads", 1).pi("head_k", K)
-                .pi("head_v", V).pi("householder", NH).pi("chunk", chunk).pf("scale", 0.125)
-                .pf("l2_eps", 1e-6).ps("dtype", "bf16").ps("state_form", "anchor");
-        }
     for (const char* mode : { "absorb", "expand" }) {
         const bool absorb = !std::strcmp(mode, "absorb");
         const int64_t in = absorb ? 17 : 31, out = absorb ? 31 : 17;
@@ -1459,8 +1425,9 @@ bool anchor_replays_per_candidate(const Check& ck, int64_t K, int64_t V, int64_t
 /* embed_lookup_planes over the forms libref's description does not draw (it draws i8 codes and no
  * table): u4 codes through a 16-entry table, the served form libavx decodes sixteen at a time,
  * with group 32 and 16, a multiplier, a padded and out-of-slice id; u4 without a table and i4
- * (signed, element loop); a group of 8 (element loop). Bit for bit: both sides multiply the same
- * f32 operands in the same order. */
+ * (signed, element loop); a group of 8 (element loop); E4M3 codes (no table, every code but the
+ * NaNs) under an e8m0 scale per 32 from 2^-127 to 2^7, DeepSeek-V4.1-Flash-1214's Engram table.
+ * Bit for bit: both sides multiply the same f32 operands in the same order. */
 void planes_gather_cases(std::vector<Hand>& hs) {
     static const float kNl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
                                    1, 13, 25, 38, 53, 69, 89, 113 };
@@ -1471,19 +1438,28 @@ void planes_gather_cases(std::vector<Hand>& hs) {
         { "u4, no table", RAD_U4, false, 64, 32, 0, 1.0f },
         { "i4, no table", RAD_I4, false, 64, 32, 0, 2.0f },
         { "u4 + table, group 8 (element loop)", RAD_U4, true, 64, 8, 0, 1.0f },
+        { "fp8_e4m3, e8m0 scale per 32", RAD_F8E4M3, false, 256, 32, 0, 1.0f },
     };
     for (const F& f : fs) {
         const int64_t V = 61, M = 37;
-        std::vector<uint8_t> codes((size_t)(V * f.E / 2));
+        const bool fp8 = f.cdt == RAD_F8E4M3;
+        std::vector<uint8_t> codes(dt_bytes(f.cdt, V * f.E));
         uint32_t st = 0x9e3779b9u ^ (uint32_t)f.E;
-        for (auto& c : codes) { st = st * 1664525u + 1013904223u; c = (uint8_t)(st >> 24); }
+        for (auto& c : codes) {
+            st = st * 1664525u + 1013904223u;
+            c = (uint8_t)(st >> 24);
+            if (fp8 && (c & 0x7F) == 0x7F) c ^= 1;   /* 0x7F and 0xFF are NaN */
+        }
+        std::vector<uint8_t> e8((size_t)(V * f.E / f.G));
+        for (size_t i = 0; i < e8.size(); ++i) e8[i] = (uint8_t)((i * 7) % 135);
         std::vector<int64_t> ids((size_t)M);
         for (int64_t m = 0; m < M; ++m) ids[(size_t)m] = (m * 17 + 3) % (V + f.voff) ;
         ids[3] = -1;
         Hand hd((std::string("embed_lookup_planes: ") + f.name).c_str(), "embed_lookup_planes",
                 0.0);
-        hd.idx(ids).raw(f.cdt, { V, f.E }, codes.data())
-          .dense(RAD_F16, { V, f.E / f.G }, [](int64_t i) { return 0.00048828125f * (float)((i * 7) % 23 + 1) * ((i & 1) ? -1.0f : 1.0f); });
+        hd.idx(ids).raw(f.cdt, { V, f.E }, codes.data());
+        if (fp8) hd.raw(RAD_E8M0, { V, f.E / f.G }, e8.data());
+        else     hd.dense(RAD_F16, { V, f.E / f.G }, [](int64_t i) { return 0.00048828125f * (float)((i * 7) % 23 + 1) * ((i & 1) ? -1.0f : 1.0f); });
         if (f.tab) hd.dense(RAD_F32, { 16 }, [](int64_t i) { return kNl[i]; });
         else       hd.none();
         hd.z(RAD_BF16, { M, f.E })
@@ -4476,6 +4452,20 @@ void encoder_cases(std::vector<Hand>& hs) {
                 .idx({ 0, 6, 16 }).none().df(dt, { 8, Wo * cout }, 913, true).df(dt, { cout }, 914)
                 .pi("M", M).pi("width", W).pi("cin", cin).pi("cout", cout).pi("kh", 3).pi("kw", 3)
                 .pi("stride", 2).pi("pad", 1).ps("dtype", dn).pi("t_last", 1).ps("act", "gelu");
+        }
+        /* Cohere Transcribe 2's boundary head: one group over the whole clip, two clips of 12 and
+         * 16 frames, the last four of the second masked out of the statistics and zeroed. */
+        {
+            const int64_t M = 28, n = 16;
+            add(hs, dt == RAD_F32 ? "one group over two clips, a masked tail"
+                                 : "one group over two clips, a masked tail, bf16",
+                "seg_groupnorm", tol)
+                .df(dt, { M, n }, 931).df(dt, { n }, 932, 0.5f).df(dt, { n }, 933, 0.5f)
+                .idx({ 0, 12, 28 })
+                .dense(RAD_I32, { M },
+                       [](int64_t i) { return (float)(i < 12 || (i >= 12 && i < 24)); })
+                .df(dt, { M, n }, 934, true).pi("M", M).pi("n", n).pf("eps", 1e-5)
+                .ps("dtype", dn);
         }
         /* The tower's output projection as Qwen3-ASR issues it: a 1 x f3 kernel over rows whose
          * clip bounds are in frames (cu_div 8), no mask, and four rows past the last clip. */

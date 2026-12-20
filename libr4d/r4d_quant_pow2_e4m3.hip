@@ -45,8 +45,28 @@ __device__ __forceinline__ float ceil_pow2_bits(float x) {
 /* scale and its inverse for a group's amax (libref group_scale) */
 __device__ __forceinline__ float pow2_scale(float amax, float floor_amax, float* inv) {
     const float s = ceil_pow2_bits(__fdiv_rn(fmaxf(amax, floor_amax), kE4m3Max));
-    *inv = s == 0.0f ? 0.0f : __fdiv_rn(1.0f, s);
+    const uint32_t u = __builtin_bit_cast(uint32_t, s);
+    *inv = (u >= 0x00800000u && u <= 0x7E800000u)
+        ? __builtin_bit_cast(float, 0x7F000000u - u)
+        : (s == 0.0f ? 0.0f : __fdiv_rn(1.0f, s));
     return s;
+}
+
+__device__ __forceinline__ int64_t kv_vldg_slot(const void* sm, long idx, int sm64) {
+    uint32_t zv = 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(zv));
+#endif
+    if (sm64) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>((const int64_t*)sm + idx) + zv;
+        const uint64_t raw = (uint64_t)(*(const __attribute__((address_space(1))) int64_t*)p);
+        const uint32_t lo = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)raw);
+        const uint32_t hi = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)(raw >> 32));
+        return (int64_t)(((uint64_t)hi << 32) | (uint64_t)lo);
+    }
+    const uint8_t* p = reinterpret_cast<const uint8_t*>((const int32_t*)sm + idx) + zv;
+    const int32_t raw = *(const __attribute__((address_space(1))) int32_t*)p;
+    return (int64_t)__builtin_amdgcn_readfirstlane(raw);
 }
 
 __device__ __forceinline__ float clamp448(float x) { return fminf(fmaxf(x, -kE4m3Max), kE4m3Max); }
@@ -93,6 +113,20 @@ __device__ __forceinline__ void dsa_quant_pow2_body(
     uint8_t* qp = q + qr.off(row);
     float amax = 0.0f;
     if constexpr (VEC) {
+        if (n == 128) {
+            const uint2 w = *(const uint2*)(xp + lane * 4);
+            const float f0 = __uint_as_float(w.x << 16);
+            const float f1 = __uint_as_float(w.x & 0xffff0000u);
+            const float f2 = __uint_as_float(w.y << 16);
+            const float f3 = __uint_as_float(w.y & 0xffff0000u);
+            const float amax = r4d_wave_max(fmaxf(fmaxf(fabsf(f0), fabsf(f1)),
+                                                  fmaxf(fabsf(f2), fabsf(f3))));
+            float inv = 0.0f;
+            const float sc = pow2_scale(amax, floor_amax, &inv);
+            if (lane == 0) s[sr.off(row)] = sc;
+            *(uint32_t*)(qp + lane * 4) = code4(f0, f1, f2, f3, inv);
+            return;
+        }
         for (int d = lane * 4; d < n; d += 128) {
             const uint2 w = *(const uint2*)(xp + d);
             amax = fmaxf(amax, fabsf(__uint_as_float(w.x << 16)));
@@ -119,13 +153,11 @@ __device__ __forceinline__ void dsa_quant_pow2_body(
     }
 }
 
-/* CH `r4dchain`: the chained form (r4d_chain.h), which a decode or verify step takes; the
- * wrapper brackets the body (whose surplus waves return early) so every block reaches the done. */
 template <bool VEC, class CH>
 __global__ __launch_bounds__(128) void dsa_quant_pow2_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     Rows xr, Rows qr, Rows sr, int M, int n, float floor_amax) {
-    if (CH::on) r4d_chain_wait();
+    if (CH::on) r4d_chain_wait_vec();
     dsa_quant_pow2_body<VEC>(x, q, s, xr, qr, sr, M, n, floor_amax);
     if (CH::on) r4d_chain_done();
 }
@@ -146,18 +178,33 @@ template <> __device__ __forceinline__ float ld_val<float>(const float* p, long 
 template <class T, bool ALIGNED>
 __device__ __forceinline__ void kv_store_fp8ds_body(
     const T* __restrict__ k, const T* __restrict__ v, const void* __restrict__ sm, int sm64,
-    uint8_t* __restrict__ kv, Rows kr, Rows vr, long sm_s, int D, int bs, long slots,
+    uint8_t* __restrict__ kv, Rows kr, Rows vr, long sm_s, int M, int D, int bs, long slots,
     long kv_p, long kv_t) {
     const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5;
-    const long t = blockIdx.x;
-    const long sl = sm64 ? ((const int64_t*)sm)[t * sm_s] : (long)((const int32_t*)sm)[t * sm_s];
+    const long t = (long)blockIdx.x;
+    if (t >= (long)M) return;
+    const long sl = (long)kv_vldg_slot(sm, t * sm_s, sm64);
     if (sl < 0 || sl >= slots) return;
-    uint8_t* dst = kv + (sl / bs) * kv_p + (sl % bs) * kv_t;
+    uint8_t* dst = kv + (bs == 16 ? (sl >> 4) : (sl / bs)) * kv_p
+                      + (bs == 16 ? (sl & 15) : (sl % bs)) * kv_t;
     const int groups = 2 * D / kGroup, half = groups / 2;
     for (int g = wave; g < groups; g += 4) {
         const bool is_v = g >= half;
         const T* src = (is_v ? v + vr.off(t) : k + kr.off(t)) + (long)(g % half) * kGroup + lane * 4;
-        const float a = ld_val(src, 0), b = ld_val(src, 1), c = ld_val(src, 2), d = ld_val(src, 3);
+        float a, b, c, d;
+        if constexpr (std::is_same<T, uint16_t>::value) {
+            if (((uintptr_t)src & 7u) == 0u) {
+                const uint2 w2 = *(const uint2*)src;
+                a = __uint_as_float(w2.x << 16);
+                b = __uint_as_float(w2.x & 0xffff0000u);
+                c = __uint_as_float(w2.y << 16);
+                d = __uint_as_float(w2.y & 0xffff0000u);
+            } else {
+                a = ld_val(src, 0); b = ld_val(src, 1); c = ld_val(src, 2); d = ld_val(src, 3);
+            }
+        } else {
+            a = ld_val(src, 0); b = ld_val(src, 1); c = ld_val(src, 2); d = ld_val(src, 3);
+        }
         const float amax = r4d_wave_max(fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d))));
         float inv = 0.0f;
         const float sc = pow2_scale(amax, 0.0f, &inv);
@@ -179,15 +226,13 @@ __device__ __forceinline__ void kv_store_fp8ds_body(
     }
 }
 
-/* CH `r4dchain`: the chained form (r4d_chain.h), which a decode or verify step takes; the wrapper
- * brackets the body (whose blocks with no slot return early) so every block reaches the done. */
 template <class T, bool ALIGNED, class CH>
 __global__ __launch_bounds__(128) void kv_store_fp8ds_kernel(
     const T* __restrict__ k, const T* __restrict__ v, const void* __restrict__ sm, int sm64,
-    uint8_t* __restrict__ kv, Rows kr, Rows vr, long sm_s, int D, int bs, long slots,
+    uint8_t* __restrict__ kv, Rows kr, Rows vr, long sm_s, int M, int D, int bs, long slots,
     long kv_p, long kv_t) {
-    if (CH::on) r4d_chain_wait();
-    kv_store_fp8ds_body<T, ALIGNED>(k, v, sm, sm64, kv, kr, vr, sm_s, D, bs, slots, kv_p, kv_t);
+    if (CH::on) r4d_chain_wait_vec();
+    kv_store_fp8ds_body<T, ALIGNED>(k, v, sm, sm64, kv, kr, vr, sm_s, M, D, bs, slots, kv_p, kv_t);
     if (CH::on) r4d_chain_done();
 }
 
@@ -211,16 +256,29 @@ extern "C" int r4d_rad_dsa_quant_pow2(const RadArgs* a, RadStream s) {
     const bool vec = n % 128 == 0 && ((uintptr_t)x->data & 7) == 0 && xr.rs % 4 == 0 &&
                      xr.piece % 4 == 0 && ((uintptr_t)q->data & 3) == 0 && qr.rs % 4 == 0 &&
                      qr.piece % 4 == 0;
-    const dim3 grid((unsigned)((M + 3) / 4));
-    /* The chained form at decode and verify heights. */
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
-#define R4D_DQ(V, CH)                                                                              \
-    R4D_EMIT(s, (dsa_quant_pow2_kernel<V, CH>), grid, dim3(128), 0, (const uint16_t*)x->data,     \
-             (uint8_t*)q->data, (float*)sc->data, xr, qr, sr, (int)M, (int)n, (float)fl)
-    const int rc = vec ? (ch ? R4D_DQ(true, r4dchain) : R4D_DQ(true, R4dUnchained))
-                       : (ch ? R4D_DQ(false, r4dchain) : R4D_DQ(false, R4dUnchained));
-#undef R4D_DQ
-    return rc;
+    const long blocks = (M + 3) / 4;
+    const unsigned blk_thr = (M <= 4) ? (unsigned)(M * 32) : 128u;
+    const unsigned blk_w = blk_thr / 32u;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && blocks <= 128 &&
+                       blocks * (long)blk_w <= 384;
+    const dim3 grid((chain || M <= 4) ? (unsigned)blocks
+                                      : r4d_cliff_rows((uint32_t)blocks, 1u, blk_w));
+    if (vec) {
+        if (chain)
+            return R4D_EMIT(s, (dsa_quant_pow2_kernel<true, r4dchain>), grid, dim3(blk_thr), 0,
+                            (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data, xr, qr,
+                            sr, (int)M, (int)n, (float)fl);
+        return R4D_EMIT(s, (dsa_quant_pow2_kernel<true, R4dUnchained>), grid, dim3(blk_thr), 0,
+                        (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data, xr, qr, sr,
+                        (int)M, (int)n, (float)fl);
+    }
+    if (chain)
+        return R4D_EMIT(s, (dsa_quant_pow2_kernel<false, r4dchain>), grid, dim3(blk_thr), 0,
+                        (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data, xr, qr, sr,
+                        (int)M, (int)n, (float)fl);
+    return R4D_EMIT(s, (dsa_quant_pow2_kernel<false, R4dUnchained>), grid, dim3(blk_thr), 0,
+                    (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data, xr, qr, sr,
+                    (int)M, (int)n, (float)fl);
 }
 
 extern "C" int r4d_rad_kv_store_fp8ds(const RadArgs* a, RadStream s) {
@@ -256,18 +314,20 @@ extern "C" int r4d_rad_kv_store_fp8ds(const RadArgs* a, RadStream s) {
     const long slots = (long)kv->shape[0] * bs;
     const bool al = ((uintptr_t)kv->data & 3) == 0 && kv->stride[0] % 4 == 0 && kv->stride[2] % 4 == 0;
     const int sm64 = sm->dtype == RAD_I64;
-    /* The chained form at decode and verify heights. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M * 4 <= 384 && M <= 128;
+    const dim3 grid(chain ? (unsigned)M : r4d_cliff_rows((uint32_t)M, 1u, 4u));
     auto go = [&](auto tag, auto alt) -> int {
         using T = decltype(tag);
         constexpr bool AL = decltype(alt)::value;
-#define KV_FP8DS_LAUNCH(CH)                                                                      \
-    R4D_EMIT(s, (kv_store_fp8ds_kernel<T, AL, CH>), dim3((unsigned)M), dim3(128), 0,             \
-             (const T*)k->data, (const T*)v->data, (const void*)sm->data, sm64,                  \
-             (uint8_t*)kv->data, kr, vr, sm_s, (int)D, (int)bs, slots, (long)kv->stride[0],      \
-             (long)kv->stride[2])
-        return chain ? KV_FP8DS_LAUNCH(r4dchain) : KV_FP8DS_LAUNCH(R4dUnchained);
-#undef KV_FP8DS_LAUNCH
+        if (chain)
+            return R4D_EMIT(s, (kv_store_fp8ds_kernel<T, AL, r4dchain>), grid,
+                            dim3(128), 0, (const T*)k->data, (const T*)v->data,
+                            (const void*)sm->data, sm64, (uint8_t*)kv->data, kr, vr, sm_s, (int)M,
+                            (int)D, (int)bs, slots, (long)kv->stride[0], (long)kv->stride[2]);
+        return R4D_EMIT(s, (kv_store_fp8ds_kernel<T, AL, R4dUnchained>), grid,
+                        dim3(128), 0, (const T*)k->data, (const T*)v->data, (const void*)sm->data,
+                        sm64, (uint8_t*)kv->data, kr, vr, sm_s, (int)M, (int)D, (int)bs, slots,
+                        (long)kv->stride[0], (long)kv->stride[2]);
     };
     using AT = std::true_type;
     using AF = std::false_type;

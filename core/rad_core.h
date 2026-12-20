@@ -186,9 +186,6 @@ struct WeightInfo {
     /* rad_weight_row_order: declared row i is the entry's row row_order[i]; empty is stored
      * order. */
     std::vector<int32_t> row_order;
-    /* A whole single-plane view declared with fewer rows than its source's plane: a row selection
-     * to come (rad_weight_row_order), and the plane's rows it chooses among. 0: none. */
-    int64_t        select_of = 0;
     /* rad_weight_alias: logical zero-copy slice of `alias_of` at `alias_row_off` along dim 0.
      * finish_layouts() verifies layout compatibility and sets `alias_byte_off`. */
     rad_weight     alias_of = 0;
@@ -510,6 +507,8 @@ public:
         std::string tmpl_ref_instruct, neg_tmpl_ref;
     } agen_str;
     bool is_audio_generator() const { return audio_gen.max_lanes != 0; }
+    /* What it makes (rad_audio_kind): RAD_AUDIO_SPEECH or RAD_AUDIO_MUSIC, 0 when not stated. */
+    int32_t audio_kind = 0;
     /* The declared video generator (rad_declare_video_generator); `max_lanes` 0 when none. */
     RadVideoGenDecl video_gen{};
     struct VideoGenStrings {
@@ -522,6 +521,12 @@ public:
         std::vector<int64_t>     decoder_max_area;
     } vgen_str;
     bool is_video_generator() const { return video_gen.max_lanes != 0; }
+    /* The image or video generator's recommended ranges (rad_gen_recommend): min_steps 0 when
+     * none were stated, the guidance pair negative when none was. */
+    struct GenRecommended {
+        int64_t min_steps = 0, max_steps = 0;
+        double  min_cfg = -1.0, max_cfg = -1.0;
+    } gen_recommended;
     /* The declared shape generator (rad_declare_shape_generator); `max_lanes` 0 when none. Its
      * name points at `sgen_name`. */
     RadShapeGenDecl shape_gen{};
