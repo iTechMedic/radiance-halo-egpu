@@ -2757,6 +2757,11 @@ int Engine::plan() {
         if (cfg_.tower_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i)
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
+        /* Local (aux split): the experts the rank's card keeps have no other home -- the pinned pool
+         * holds the partner's, and the mover places the rank's as static weights -- so they are
+         * the floor, and a cache whose worst case does not fit beside them backs less of it. */
+        if (cfg_.aux_device >= 0 && !aux_auto_)
+            for (VramFacts& f : facts) f.expert_floor = std::max(f.expert_floor, f.experts);
         VramBudget vb;
         RAD_TRY(vram_budget_resolve(cfg_, facts, &vb));
         /* Local (--aux-split auto): this program has no split; the rank's card takes as many routed
