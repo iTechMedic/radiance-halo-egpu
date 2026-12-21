@@ -88,6 +88,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace rad {
@@ -375,6 +376,13 @@ struct NemoChonkMoe {
     rad_op            op_add = 0, op_shared_ar = 0, op_trunk_ar = 0;
     bool              needs_reduce_ = false;
     bool              fc2_write_x_ = true;
+    bool              shared_early_ = false;      /* local (aux split): see declare */
+    mutable bool      shared_issued_ = false;
+    static void issue_shared_beside(RadCtx* c, void* self, int64_t T) {
+        const NemoChonkMoe* m = static_cast<const NemoChonkMoe*>(self);
+        m->shared.step(c, T);
+        m->shared_issued_ = true;
+    }
 
     bool combined_out() const { return op_add != 0; }
     bool needs_reduce() const { return needs_reduce_; }
@@ -851,6 +859,21 @@ struct NemoChonkMoe {
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),
                                     nm.ckpt("%s.shared_experts.w2.weight", pre), s.shared_ff,
                                     s.clamp, w.in, w.sup, w.sff, w.sout, sh_sh));
+        /* Local (aux split): the shared expert is issued in the wait for the aux card's experts
+         * (step_impl), ahead of its declared place, so what it writes leaves the sharing pool
+         * (rad_buf_concurrent). RADIANCE_AUX_SHARED_LATE=1 keeps the declared order. */
+        shared_early_ = false;
+        if (cfg.aux_r > 0 && moe.aux && !sh_sh) {
+            const char* e = std::getenv("RADIANCE_AUX_SHARED_LATE");
+            if (!(e && *e && *e != '0')) {
+                for (rad_buf x : { w.sup, w.sff.x, w.sff.q, w.sff.s, w.sff.q8, w.sff.s8, w.sout,
+                                   shared.up.row_q, shared.up.row_scale, shared.up.a8q,
+                                   shared.up.a8s, shared.down.row_q, shared.down.row_scale,
+                                   shared.down.a8q, shared.down.a8s })
+                    if (x) RAD_ARCH_TRY(rad_buf_concurrent(b, x));
+                shared_early_ = true;
+            }
+        }
         op_add = op_shared_ar = op_trunk_ar = 0;
         needs_reduce_ = false;
         if (sh_fc2 && sh_sh) {
@@ -1003,10 +1026,17 @@ struct NemoChonkMoe {
 
 private:
     void step_impl(RadCtx* c, const RadBatch* batch, int64_t T) const {
+        /* Local (aux split): the shared expert in the wait for the aux card (MoeQ::aux_beside). */
+        shared_issued_ = false;
+        if (shared_early_) {
+            moe.aux_beside = &issue_shared_beside;
+            moe.aux_beside_arg = const_cast<NemoChonkMoe*>(this);
+        }
         step_routed_compute(c, batch, T);
+        moe.aux_beside = nullptr;
         step_routed_ar_norm(c, T);
         step_routed_finish(c, T);
-        step_shared(c, T);
+        if (!shared_issued_) step_shared(c, T);
         if (op_shared_ar) RAD_ISSUE_N(c, op_shared_ar, T * s.embd, brows(w.sout, T), RAD_NONE);
         if (op_add)
             RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, s.embd),

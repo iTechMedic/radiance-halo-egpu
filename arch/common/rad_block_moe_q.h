@@ -823,6 +823,12 @@ struct MoeQ {
                   int par, int stage) const;
     void pass_aux_end(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar, int par) const;
     bool   aux = false;
+    /* Local (aux device): work the caller owns that reads nothing the routed arm writes, issued on
+     * lane 0 once this instance's own lane-0 share of the pass is out and before the wait for the
+     * aux card's gather (pass_aux), so it runs in that wait instead of after it. One shot: the
+     * first pass of a step takes it and clears it. `stage` 0 only. */
+    mutable void (*aux_beside)(RadCtx*, void*, int64_t) = nullptr;
+    mutable void*  aux_beside_arg = nullptr;
     /* Local (aux device): `tiled_dn` -- set before declare -- asks the aux card's down GEMM to
      * read its experts in the tiled order (moe_gemm_q's `w_tiled`; rad_aux_tile rewrites the
      * planes). `tiled_dn_on` says the op was declared so, over `dn_n` rows of `dn_k` codes. */
@@ -3410,6 +3416,11 @@ inline void MoeQ::pass_aux(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
         shared_up(c_, T, r0, rows, gate_done);
         gq_sh.step(c_, w.sgu, T, r0, rows);
         sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    }
+    if (stage == 0 && aux_beside) {
+        void (*const f)(RadCtx*, void*, int64_t) = aux_beside;
+        aux_beside = nullptr;
+        f(c_, aux_beside_arg, T);
     }
     if (stage == 0) pass_aux_end(c_, T, r0, rows, own_ar, par);
 }
