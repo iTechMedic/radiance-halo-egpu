@@ -154,6 +154,9 @@ struct RadBuilder {
     /* The image generator's declaration (rad_declare_generator), if any. */
     RadGeneratorDecl generator{};
     std::string      generator_name;
+    /* The image filter's declaration (rad_declare_image_filter), if any. */
+    RadImageFilterDecl filter{};
+    std::string        filter_name;
     /* rad_gen_recommend's steps and guidance; steps 0 when not called. */
     int64_t rec_steps[2] = { 0, 0 };
     double  rec_cfg[2] = { -1.0, -1.0 };
@@ -169,6 +172,8 @@ struct RadBuilder {
     /* What rad_weight_encoding answers: the first entry whose key the source name contains. Empty
      * means no model, so every weight is plain in its declared dtype. */
     std::vector<std::pair<std::string, RadEncoding>> encs;
+    /* As rad-convert: rad_weight_encoding answers RAD_E_NOTFOUND for a name with no map yet. */
+    bool encs_after_map = false;
     std::map<std::string, std::vector<int64_t>> shapes;  /* optional unsharded shapes by exact name */
 
     const RecOp* op_of(rad_op h) const { return h ? &ops[h - 1] : nullptr; }
@@ -221,6 +226,11 @@ extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const Rad
 
 extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
                                    uint32_t* rank) {
+    if (b->encs_after_map && source) {
+        bool mapped = false;
+        for (const RecMap& mp : b->maps) mapped = mapped || mp.declared == source;
+        if (!mapped) return RAD_E_NOTFOUND;
+    }
     for (const auto& [key, e] : b->encs) {
         if (!source || !std::strstr(source, key.c_str())) continue;
         *out = e;
@@ -402,6 +412,14 @@ extern "C" int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
     b->generator = *d;
     b->generator_name = d->name ? d->name : "";
+    return RAD_OK;
+}
+
+/* An image filter's declaration, recorded whole; it too excludes logits. */
+extern "C" int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d) {
+    if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
+    b->filter = *d;
+    b->filter_name = d->name ? d->name : "";
     return RAD_OK;
 }
 
@@ -757,7 +775,6 @@ extern "C" int rad_aux_adapt_plan(RadCtx*, int, int64_t, int64_t, RadAuxSwap*, i
 extern "C" int rad_aux_adapt_weights(RadCtx*, rad_weight, rad_weight) { return RAD_OK; }
 extern "C" int rad_aux_adapt_rows(RadCtx*, rad_weight, int64_t, int64_t) { return RAD_OK; }
 extern "C" int rad_aux_adapt_commit(RadCtx*) { return 0; }
-extern "C" int rad_aux_tile(RadCtx*, const rad_weight*, int, int64_t, int64_t, int) { return 0; }
 extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
 extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return 0; }
 extern "C" int rad_cpu_tail_merge(RadCtx* c, rad_buf e, int64_t n) { (void)c; (void)e; (void)n; return RAD_OK; }

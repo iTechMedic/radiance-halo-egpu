@@ -351,8 +351,13 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
     ce.slot = slot;
     WeightTable& t = wtabs_[slot];
     /* While recording, the refresh is host work: cut the tape and name the table, so a play
-     * refreshes it on this lane with whatever the mover has changed by then. */
-    if (rec_) {
+     * refreshes it on this lane with whatever the mover has changed by then. A table that can
+     * never move (no stager and no residency table, e.g. --placement all_vram) needs no named
+     * refresh point, but its first issue still uploads the pointer array; keep that host copy out
+     * of the recording, or the first pass carries dispatches a later pass does not and the audit
+     * refuses it. */
+    const bool tape_table = rec_ && (stager_ || residency_);
+    if (tape_table) {
         tape_cut();
         TapeStep st;
         st.kind = kTapeTable;
@@ -361,8 +366,8 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
         st.a = (int32_t)slot;
         st.b = (int32_t)h;
         rec_->steps.push_back(st);
-        tape_pause(true);
     }
+    if (rec_) tape_pause(true);
     int rc = RAD_OK;
     if (!t.checked || t.full || !t.pend.empty()) rc = table_refresh(h, operand, t);
     if (rec_) tape_pause(false);
@@ -1785,9 +1790,6 @@ int rad_aux_adapt_rows(RadCtx* c, rad_weight w, int64_t i, int64_t j) {
     return c ? static_cast<rad::Ctx*>(c)->aux_adapt_rows(w, i, j) : RAD_E_INVAL;
 }
 int rad_aux_adapt_commit(RadCtx* c) { return c ? static_cast<rad::Ctx*>(c)->aux_adapt_commit() : 0; }
-int rad_aux_tile(RadCtx* c, const rad_weight* ws, int n, int64_t rows, int64_t row_bytes, int piece) {
-    return c ? static_cast<rad::Ctx*>(c)->aux_tile(ws, n, rows, row_bytes, piece) : RAD_E_INVAL;
-}
 
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {
     return c ? static_cast<rad::Ctx*>(c)->weight_ptr(w) : nullptr;

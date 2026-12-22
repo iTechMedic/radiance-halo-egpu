@@ -452,8 +452,6 @@ public:
     int  aux_adapt_weights(rad_weight aux_w, rad_weight rank_w);
     int  aux_adapt_rows(rad_weight w, int64_t i, int64_t j);
     int  aux_adapt_commit();
-    /* rad_aux_tile in rad_runtime.h. */
-    int  aux_tile(const rad_weight* ws, int n, int64_t rows, int64_t row_bytes, int piece);
     /* The exchanges planned since the last call, for a tally keyed by slot (--expert-stats). */
     struct AuxSwapRec { int32_t layer, aux_slot, rank_slot; };
     void aux_adapt_take_swaps(std::vector<AuxSwapRec>* out) { out->swap(aux_adapt_.log); aux_adapt_.log.clear(); }
@@ -755,7 +753,9 @@ private:
                   int rec1);
     int  haz_mark(PassTape& t);
 
-    static constexpr size_t  kTapes      = 48;     /* recorded passes kept, least recently used out */
+    static constexpr size_t  kTapes      = 256;    /* recorded passes kept, least recently used out;
+                                                    * decode batches vary by active shape and
+                                                    * draft width, so 48 evicted hot tapes */
     static constexpr int64_t kAuditPlays = 1024;
 
     std::vector<PassTape> tapes_;
@@ -882,7 +882,7 @@ private:
      * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */
     bool ct_unready_ = false;
     void ct_free(CtState& x);
-    bool ct_bind(int layer, const RadCpuTail& d);
+    bool ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok);
     int  ct_refresh_slot(int32_t slot);
     int  ct_refresh_live(WeightTable& t);
     void xp_serve(XpState& x);
@@ -964,8 +964,7 @@ private:
         uint64_t obs = 0;               /* histograms since the last round */
         int64_t  t_last_ms = 0;
         /* the round being built */
-        /* `piece` > 0: the aux unit holds the plane in the tiled order (rad_aux_tile). */
-        struct Xw { void* host; void* dev; int64_t bytes; int64_t rows; int64_t row; int piece; };
+        struct Xw { void* host; void* dev; int64_t bytes; };
         struct Xr { void* a; void* b; int64_t bytes; };
         std::vector<Xw> xw;
         std::vector<Xr> xr;
@@ -987,10 +986,6 @@ private:
     int  aux_adapt_flush();
     RadEvent  aux_ev_[3]    = { nullptr, nullptr, nullptr };
     RadEvent  mark_ev_[RAD_LANE_MARKS] = {};   /* rad_lane_mark, system scope */
-    /* By weight: the geometry rad_aux_tile rewrote its aux unit with, `piece` 0 for the
-     * source order. */
-    struct AuxTile { int64_t rows = 0, row = 0; int piece = 0; };
-    std::vector<AuxTile> aux_tiled_;
     RadEvent  host_mark_ev_ = nullptr;         /* rad_lane_host_mark, a host-wait event */
     bool      host_mark_set_ = false;
     void*     aux_scratch_  = nullptr;

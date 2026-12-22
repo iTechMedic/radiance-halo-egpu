@@ -107,6 +107,7 @@ struct NemoChonkFfnShape {
     double  route_scale = 3.16;   /* moe.routed_scale, applied once by the router (§4.2) */
     double  clamp = 16.0;         /* squared_relu_tanh_clamp_scale (§3) */
     double  eps = 1e-5;           /* norm_eps, routed_expert_norm's (§3) */
+    bool    router_bias_logit = false; /* moe.router_bias_space: false "score", true "logit" */
 
     int check() const {
         const bool ok = embd > 0 && dense_ff > 0 && experts >= 1 && experts <= 512 && top_k >= 1 &&
@@ -324,12 +325,26 @@ struct NemoChonkMoe {
         /* Local (aux split): the rank's experts declared as fixed residents rather than movement
          * units, for adaptive placement (RADIANCE_AUX_ADAPT; NemoChonkMoe::aux_adapt). */
         bool    fixed_r = false;
-        /* Local (aux split, RADIANCE_AUX_TILED): the aux card's down experts in the tiled order
-         * (MoeQ::tiled_dn; NemoChonkMoe::aux_tile). */
-        bool    aux_tiled = false;
         /* A suffix for declare_wire's buffer names, so a second wire can be declared beside the
          * first (the MTP head's, which keeps its experts on the rank's card under a split). */
         const char* tag = "";
+        /* Probed routed-expert activation wire: true for rotated int8 / IQR trellis experts
+         * (had_quant_act_i8g at group 128), false for native OCP MXFP4 (32/ue8m0). */
+        bool    expert_a8 = false;
+        /* Per-linear int8 activation pairs probed before declare_wire (shared_ff and latent_norm). */
+        bool    sff_probed = false, sff_i8 = false;
+        int64_t sff_g8 = RAD_SCALE_GROUP;
+        bool    ln_probed = false, ln_i8 = false;
+        int64_t ln_g8 = RAD_SCALE_GROUP;
+        /* Live GPTQ / EXPCALIB tap forwarding into MoeQ::Config. */
+        bool        calib = false;
+        const char* calib_dir = nullptr;
+        int64_t     calib_tokens = 0;
+        /* Width-split TP experts: every rank holds a width slice (expert_ff / world, or
+         * parity-balanced whole trellis-run slices when expert_ff / world falls mid-run) of all
+         * experts instead of whole experts, eliminating worst-case token-routing load imbalance. */
+        bool        width_split = false;
+        int64_t     ff_lo[2] = { 0, 0 }, ff_hi[2] = { 0, 0 };
     };
     struct Wire {
         ActQ    shortcut{};    /* [max_tok, embd]   shortcut_moe_pre_norm's output; caller's */
@@ -363,12 +378,12 @@ struct NemoChonkMoe {
     rad_op            op_fc1_qfp8 = 0;
     int64_t           fc1_qfp8_rows = 0;
     NormQuantPair     ln_nq{};
+    ActQ              ln_act{};
     rad_op            op_ar_ln = 0, op_ar_gather_ln = 0;
     NemoChonkRelu2Mlp shared{};
     MoeQ              moe{};
     MoeQ              moe_r{};   /* local (aux split): the experts on the rank's card */
     mutable bool      claimed = false;   /* aux_adapt: the rank's expert weights were claimed */
-    mutable bool      tiled = false;     /* aux_tile: the aux card's down planes were rewritten */
     /* Local (aux split): this layer's slot order, set before declare() -- `experts` checkpoint
      * expert ids, slot s holding expert order[s], so the hottest go last, on the rank's card.
      * The router is read in that order. Null: slot s holds expert s. */
@@ -394,11 +409,85 @@ struct NemoChonkMoe {
                !op_shared_ar && !op_add && !op_trunk_ar;
     }
 
+    /* Prefer canonical single-scoped `nm.f("%s.weight", stem)` (v2.11.0+ containers and
+     * rad-convert). Fall back to the v2.10.1 doubled-scope name (`mtp.mtp.blk.*`) when only that
+     * encoding exists in the container so existing Nano 95B / Flash 422B .rad files keep loading. */
+    static const char* resolve_stem(RadBuilder* b, Names& nm, const char* stem) {
+        RadEncoding e{};
+        if (weight_enc(b, nm.f("%s.weight", stem), &e)) return stem;
+        const char* legacy = nm.f("%s", stem);
+        if (std::strcmp(legacy, stem) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &e))
+            return legacy;
+        return stem;
+    }
+
     static int64_t pass_rows(const Geom& g, const Config& c) {
         return c.rows > 0 && c.rows < g.max_tok ? c.rows : g.max_tok;
     }
     static int64_t local_experts(const NemoChonkFfnShape& s, const Config& c) {
         return c.n_expert > 0 ? c.n_expert : s.experts;
+    }
+
+    static int64_t local_expert_ff(const Geom& g, const NemoChonkFfnShape& s, const Config& c) {
+        if (c.width_split && g.world > 1 && c.ff_hi[0] > 0 && c.ff_hi[1] > 0)
+            return std::max(c.ff_hi[0] - c.ff_lo[0], c.ff_hi[1] - c.ff_lo[1]);
+        return (c.width_split && g.world > 1) ? s.expert_ff / g.world : s.expert_ff;
+    }
+
+    static bool can_split_width(int64_t expert_ff, int world, int64_t unit) {
+        if (world <= 1 || expert_ff <= 0 || unit <= 0 || expert_ff % RAD_SCALE_GROUP != 0)
+            return false;
+        if (expert_ff % world == 0 && (expert_ff / world) % unit == 0) return true;
+        if (expert_ff % unit != 0) return false;
+        const int64_t nt = expert_ff / unit;
+        return (world == 2 && nt >= 2 && nt % 2 == 1) ||
+               (world == 4 && nt >= 4 && nt % 4 == 2);
+    }
+
+    static int configure_width_split(const Geom& g, const NemoChonkFfnShape& s, int64_t unit,
+                                     Config* c, MoeQ::Config* mc = nullptr) {
+        if (!c) return RAD_E_INVAL;
+        c->ff_lo[0] = c->ff_lo[1] = c->ff_hi[0] = c->ff_hi[1] = 0;
+        if (c->width_split && g.world > 1) {
+            if (unit < RAD_SCALE_GROUP || unit % RAD_SCALE_GROUP != 0) return RAD_E_UNSUPPORTED;
+            if (s.expert_ff % g.world == 0 && (s.expert_ff / g.world) % unit == 0) {
+                /* Even width split across all ranks. */
+            } else if (can_split_width(s.expert_ff, g.world, unit)) {
+                const int64_t nt = s.expert_ff / unit;
+                const int64_t base = nt / g.world, extra = nt % g.world, step = g.world / 2;
+                for (int q = 0; q < 2; ++q) {
+                    const int64_t r = (g.rank + q * step) % g.world;
+                    const int64_t t0 = r * base + std::min<int64_t>(r, extra);
+                    const int64_t t1 = t0 + base + (r < extra ? 1 : 0);
+                    c->ff_lo[q] = t0 * unit;
+                    c->ff_hi[q] = t1 * unit;
+                }
+            } else {
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+        if (mc) {
+            mc->n_ff_exp = local_expert_ff(g, s, *c);
+            mc->ff_lo[0] = c->ff_lo[0];
+            mc->ff_hi[0] = c->ff_hi[0];
+            mc->ff_lo[1] = c->ff_lo[1];
+            mc->ff_hi[1] = c->ff_hi[1];
+        }
+        return RAD_OK;
+    }
+
+    static int64_t probed_width_unit(RadBuilder* b, Names& nm, int l, const NemoChonkFfnShape& s,
+                                     const MoeQ::Config& mc) {
+        if (!mc.expert_iqr) return RAD_SCALE_GROUP;
+        int64_t unit = (s.expert_ff % 512 == 0) ? 512 : (int64_t)RAD_SCALE_GROUP;
+        RadEncoding e{};
+        const char* pn = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
+                              (long long)(mc.probed_expert + mc.probed_count - 1));
+        if (weight_enc(b, pn, &e) && rad_enc_is(&e, "trellis")) {
+            const RadEncPlane* tp = rad_enc_plane(&e, "trellis");
+            if (tp && tp->block[0] > unit) unit = tp->block[0];
+        }
+        return unit;
     }
 
     static int check_config(const NemoChonkFfnShape& s, const Config& c) {
@@ -416,6 +505,8 @@ struct NemoChonkMoe {
                     (long long)c.aux_r, (long long)ne);
             return RAD_E_INVAL;
         }
+        if (c.width_split && (ne != s.experts || c.expert_base != 0))
+            return RAD_E_INVAL;
         return RAD_OK;
     }
 
@@ -446,11 +537,16 @@ struct NemoChonkMoe {
         mc.n_expert_all = s.experts;
         mc.expert_base = c.expert_base;
         mc.top_k = s.top_k;
-        mc.n_ff_exp = s.expert_ff;
+        mc.n_ff_exp = local_expert_ff(g, s, c);
+        mc.ff_lo[0] = c.ff_lo[0];
+        mc.ff_hi[0] = c.ff_hi[0];
+        mc.ff_lo[1] = c.ff_lo[1];
+        mc.ff_hi[1] = c.ff_hi[1];
         /* NORMALIZED_SIGMOID: sigmoid scores, the F32 bias added to the scores for selection only
          * (router_bias_space "score"), the kept unbiased scores renormalised then x routed_scale
          * (§4.2). */
         mc.sigmoid_router = 1;
+        mc.router_score = s.router_bias_logit ? "sigmoid_logit" : nullptr;
         mc.router_fuse = 1;
         mc.norm_topk = 1;
         mc.route_scale = s.route_scale;
@@ -462,10 +558,16 @@ struct NemoChonkMoe {
         mc.no_reduce = 0;   /* the latent all-reduce before the norm (see the header) */
         mc.rows = pass_rows(g, c);
         mc.probed_expert = c.expert_base;
+        if (c.calib) {
+            mc.calib = 1;
+            if (c.calib_dir && *c.calib_dir) mc.calib_out = c.calib_dir;
+            if (c.calib_tokens > 0) mc.calib_rows_target = (long long)c.calib_tokens;
+        }
     }
 
-    /* Reads layer `l`'s expert format; the native container's MXFP4 is the one served. An unknown
-     * encoding (no container yet, as in the declare-only tests) is taken as MXFP4. */
+    /* Reads layer `l`'s expert format; native OCP MXFP4 and rotated int8 / IQR trellis experts are
+     * served. An unknown encoding (no container yet, as in declare-only tests) defaults to MXFP4
+     * unless Config::expert_a8 asks for IQR. */
     static int probe(RadBuilder* b, Names& nm, const Geom& g, int l, const NemoChonkFfnShape& s,
                      const Config& c, const char* pre, MoeQ::Src* out) {
         if (!b || !pre || !out) return RAD_E_INVAL;
@@ -478,14 +580,20 @@ struct NemoChonkMoe {
         const char* pn = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
                               (long long)(mc.probed_expert + mc.probed_count - 1));
         if (!weight_enc(b, pn, &e)) {
-            mc.expert_mx = 1;
+            if (c.expert_a8) {
+                mc.expert_iqr = 1;
+                mc.expert_rot = 1;
+            } else {
+                mc.expert_mx = 1;
+            }
             return RAD_OK;
         }
-        if (!mc.expert_mx) {
+        if (!mc.expert_mx && !mc.expert_iqr && !mc.expert_i8) {
             char en[256] = {};
             rad_enc_format(&e, en, sizeof en);
-            fprintf(stderr, "radiance: '%s' is %s; NemoChonk's routed experts are served as their "
-                            "OCP MXFP4 (E2M1 + E8M0 per 32) only so far\n", pn, en);
+            fprintf(stderr, "radiance: '%s' is %s; NemoChonk's routed experts are served as "
+                            "OCP MXFP4 (E2M1 + E8M0 per 32) or rotated int8 / IQR trellis\n",
+                    pn, en);
             return RAD_E_DTYPE;
         }
         return RAD_OK;
@@ -511,18 +619,27 @@ struct NemoChonkMoe {
             w->lat.x = decl_b(b, nm.f("mistrallarge5_moe.latent"), RAD_BF16, { T, s.latent });
             w->ln.x = decl_b(b, nm.f("mistrallarge5_moe.latent_norm"), RAD_BF16, { T, s.latent });
             if (!w->sup || !w->sff.x || !w->sout || !w->lat.x || !w->ln.x) return RAD_E_INVAL;
-            const bool i8 = g.i8_group != 0;
-            const int64_t g8 = i8 ? g.i8_group : (int64_t)RAD_SCALE_GROUP;
-            RAD_ARCH_TRY(w->sff.declare_pair(b, nm, g, "mistrallarge5_moe.shared_ff", SF, 0, i8, g8,
-                                             "relu2_clamped_had_quant_i8g"));
+            const bool sff_i8 = c.sff_probed ? c.sff_i8 : (g.i8_group != 0);
+            const int64_t sff_g8 = sff_i8 ? (c.sff_probed ? c.sff_g8 : g.i8_group)
+                                          : (int64_t)RAD_SCALE_GROUP;
+            RAD_ARCH_TRY(w->sff.declare_pair(b, nm, g, "mistrallarge5_moe.shared_ff", SF, 0, sff_i8,
+                                             sff_g8, "relu2_clamped_had_quant_i8g"));
+            const bool ln_i8 = c.ln_probed ? c.ln_i8 : (g.i8_group != 0);
+            const int64_t ln_g8 = ln_i8 ? (c.ln_probed ? c.ln_g8 : g.i8_group)
+                                        : (int64_t)RAD_SCALE_GROUP;
             RAD_ARCH_TRY(w->ln.declare_pair(b, nm, g, "mistrallarge5_moe.latent_norm", s.latent, 0,
-                                            i8, g8, "rmsnorm_had_quant_i8g"));
+                                            ln_i8, ln_g8, "rmsnorm_had_quant_i8g"));
         } else if (!w->sup || !w->sff.x || !w->sout || !w->lat.x || !w->lat.q || !w->ln.x)
             return RAD_E_INVAL;
-        /* MXFP8 activations for the MXFP4 experts: per-32 E4M3 under E8M0 scales (§6.2's
-         * activation rule is quant_act_fp8's ue8m0 form), with codes on any trunk. */
+        /* Activations for the routed experts: per-32 E4M3 under E8M0 scales for MXFP4 experts, or
+         * rotated int8 at group 128 for IQR trellis / rotated int8 experts. */
         auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows,
                                 int domain) {
+            if (c.expert_a8) {
+                a.q8_fed = a.q8_rot = true;
+                return a.declare_qs(b, nm, mistrallarge5_expert_geom(g, width), name, width, rows,
+                                    true, false, RAD_SCALE_GROUP, domain);
+            }
             a.group = RAD_MX_GROUP;
             a.ue8m0 = true;
             return a.declare_qs(b, nm, mistrallarge5_expert_geom(g, width), name, width, rows,
@@ -536,6 +653,17 @@ struct NemoChonkMoe {
          * which both cards address; the aux card never reads the rank's VRAM. */
         const bool aux = c.aux_r > 0;
         const int xdom = aux ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+        const int64_t eff_w = local_expert_ff(g, s, c);
+        if (c.width_split && g.world > 1) {
+            if (c.ff_hi[0] > 0 || c.ff_hi[1] > 0) {
+                const int64_t w0 = c.ff_hi[0] - c.ff_lo[0], w1 = c.ff_hi[1] - c.ff_lo[1];
+                if (w0 <= 0 || w1 <= 0 || w0 % RAD_SCALE_GROUP || w1 % RAD_SCALE_GROUP ||
+                    c.ff_lo[0] % RAD_SCALE_GROUP || c.ff_lo[1] % RAD_SCALE_GROUP)
+                    return RAD_E_UNSUPPORTED;
+            } else if (s.expert_ff % g.world || eff_w % RAD_SCALE_GROUP) {
+                return RAD_E_UNSUPPORTED;
+            }
+        }
         MoeQ::Wire& m = w->moe;
         m = MoeQ::Wire{};
         /* Under the aux split, and for a tagged wire, the counts are the wire's own row and the
@@ -563,16 +691,17 @@ struct NemoChonkMoe {
             m.inv = decl_b(b, nm.f("mistrallarge5_moe.inv"), RAD_I32, { slots });
             if (!m.inv) return RAD_E_INVAL;
         }
-        /* Ungated: the first GEMM is expert_ff wide, not twice it. Skip the bf16 activation
+        /* Ungated: the first GEMM is local expert_ff wide, not twice it. Skip the bf16 activation
          * plane when relu2_clamped_quant_fp8 is available (the MXFP4 experts read only eff.q/s,
          * so an unused eff.x would otherwise stay pinned across the entire arena lifetime). */
         m.egu = decl_b(b, nm.f("mistrallarge5_moe.egu%s", c.tag), RAD_BF16,
-                       { slots, s.expert_ff }, RAD_BUF_TRANSIENT, xdom);
-        const bool need_eff_x = !(s.clamp > 0.0 && (s.expert_ff & 31) == 0 &&
-                                           rad_op_declared(b, "relu2_clamped_quant_fp8"));
+                       { slots, eff_w }, RAD_BUF_TRANSIENT, xdom);
+        const bool need_eff_x = c.calib || c.expert_a8 ||
+                                !(s.clamp > 0.0 && (eff_w & 31) == 0 &&
+                                  rad_op_declared(b, "relu2_clamped_quant_fp8"));
         if (need_eff_x) {
             m.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff%s", c.tag), RAD_BF16,
-                             { slots, s.expert_ff }, RAD_BUF_TRANSIENT, xdom);
+                             { slots, eff_w }, RAD_BUF_TRANSIENT, xdom);
             if (!m.eff.x) return RAD_E_INVAL;
         }
         m.edn = decl_b(b, nm.f("mistrallarge5_moe.edn%s", c.tag), RAD_BF16, { slots, s.latent },
@@ -582,7 +711,7 @@ struct NemoChonkMoe {
         {
             /* The name is copied before the next nm.f() can move the pool. */
             const std::string en = std::string("mistrallarge5_moe.eff") + c.tag;
-            RAD_ARCH_TRY(decl_exp_act(m.eff, en.c_str(), s.expert_ff, slots, xdom));
+            RAD_ARCH_TRY(decl_exp_act(m.eff, en.c_str(), eff_w, slots, xdom));
         }
         w->lat_h = ActQ{};
         w->moe_r = MoeQ::Wire{};
@@ -611,14 +740,14 @@ struct NemoChonkMoe {
         r.ecnt = decl_b(b, nm.f("mistrallarge5_moe.ecnt_r%s", c.tag), RAD_I32, { ne },
                         RAD_BUF_PERSIST);
         r.egu = decl_b(b, nm.f("mistrallarge5_moe.egu_r%s", c.tag), RAD_BF16,
-                       { slots, s.expert_ff });
+                       { slots, eff_w });
         r.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff_r%s", c.tag), RAD_BF16,
-                         { slots, s.expert_ff });
+                         { slots, eff_w });
         r.edn = decl_b(b, nm.f("mistrallarge5_moe.edn_r%s", c.tag), RAD_BF16,
                        { slots, s.latent });
         if (!r.sorted || !r.eoff || !r.ecnt || !r.egu || !r.eff.x || !r.edn) return RAD_E_INVAL;
         const std::string rn = std::string("mistrallarge5_moe.eff_r") + c.tag;
-        return decl_exp_act(r.eff, rn.c_str(), s.expert_ff, slots, RAD_DOMAIN_DEVICE);
+        return decl_exp_act(r.eff, rn.c_str(), eff_w, slots, RAD_DOMAIN_DEVICE);
     }
 
     /* `pre`: the checkpoint's "layers.L", L the index of the mixer before the `E` (MoE tensors are
@@ -635,9 +764,14 @@ struct NemoChonkMoe {
         if (!b || !pre) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
         RAD_ARCH_TRY(check_config(s, cfg));
-        const bool lat_ok = w.lat.q && w.lat.s && w.lat.group == RAD_MX_GROUP && w.lat.ue8m0 &&
-                            !w.lat.q8_fed && w.moe.eff.q && w.moe.eff.s &&
-                            w.moe.eff.group == RAD_MX_GROUP && w.moe.eff.ue8m0;
+        const bool lat_ok = cfg.expert_a8
+            ? (w.lat.q8 && w.lat.s8 && w.lat.g8 == RAD_SCALE_GROUP && w.lat.q8_fed &&
+               w.lat.q8_rot && !w.lat.ue8m0 && w.moe.eff.q8 && w.moe.eff.s8 &&
+               w.moe.eff.g8 == RAD_SCALE_GROUP && w.moe.eff.q8_fed && w.moe.eff.q8_rot &&
+               !w.moe.eff.ue8m0)
+            : (w.lat.q && w.lat.s && w.lat.group == RAD_MX_GROUP && w.lat.ue8m0 &&
+               !w.lat.q8_fed && w.moe.eff.q && w.moe.eff.s && w.moe.eff.group == RAD_MX_GROUP &&
+               w.moe.eff.ue8m0);
         if (g.n_embd != s.embd || !w.shortcut.x || !w.in.x || !w.out || !w.sout || !w.sup ||
             !w.sff.x || !w.lat.x || !lat_ok || !w.ln.x || !w.moe.logits || !w.moe.ids ||
             !w.moe.ew) {
@@ -650,11 +784,15 @@ struct NemoChonkMoe {
 
         /* ---- routed_expert_down_proj: hidden -> latent over the shortcut, then the latent's
          * MXFP8 codes for the experts' first GEMM. */
-        char lat_in[64], lat_out[64], sh_up[64], sh_dn[64];
-        std::snprintf(lat_in,  sizeof lat_in,  "blk.%d.ffn_latent_in", l);
-        std::snprintf(lat_out, sizeof lat_out, "blk.%d.ffn_latent_out", l);
-        std::snprintf(sh_up,   sizeof sh_up,   "blk.%d.ffn_up_shexp", l);
-        std::snprintf(sh_dn,   sizeof sh_dn,   "blk.%d.ffn_down_shexp", l);
+        char lat_in_buf[64], lat_out_buf[64], sh_up_buf[64], sh_dn_buf[64];
+        std::snprintf(lat_in_buf,  sizeof lat_in_buf,  "blk.%d.ffn_latent_in", l);
+        std::snprintf(lat_out_buf, sizeof lat_out_buf, "blk.%d.ffn_latent_out", l);
+        std::snprintf(sh_up_buf,   sizeof sh_up_buf,   "blk.%d.ffn_up_shexp", l);
+        std::snprintf(sh_dn_buf,   sizeof sh_dn_buf,   "blk.%d.ffn_down_shexp", l);
+        const char* lat_in  = resolve_stem(b, nm, lat_in_buf);
+        const char* lat_out = resolve_stem(b, nm, lat_out_buf);
+        const char* sh_up   = resolve_stem(b, nm, sh_up_buf);
+        const char* sh_dn   = resolve_stem(b, nm, sh_dn_buf);
         RAD_ARCH_TRY(fc1.declare(b, nm, g, lat_in, s.latent, s.embd,
                                  RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.routed_expert_down_proj.weight", pre) },
@@ -694,9 +832,16 @@ struct NemoChonkMoe {
         } else {
             RAD_ARCH_TRY(probe(b, nm, g, l, s, cfg, pre, &ms));
         }
-        if (!ms.cfg.expert_mx) return RAD_E_DTYPE;
-        const bool fuse_ar_ln = g.world == 2 && w.ln.q8_fed && w.ln.q8_rot && w.ln.cq() &&
-                                w.ln.cs() && (s.latent % w.ln.cg() == 0) &&
+        if (cfg.expert_a8 ? !(ms.cfg.expert_iqr || ms.cfg.expert_i8) : !ms.cfg.expert_mx)
+            return RAD_E_DTYPE;
+        /* Probe fc2 before declaring the latent norm so we know whether fc2 consumes the BF16
+         * plane (`w.ln.x`) or rotated int8 codes (`w.ln.cq`), and whether column sharding is valid
+         * (only quantized gemm_nt_q supports column-sliced inputs). */
+        const char* fc2_src = nm.ckpt("%s.routed_expert_up_proj.weight", pre);
+        if (!fc2.mapped) RAD_ARCH_TRY(fc2.probe(b, nm, g, lat_out, { fc2_src }));
+        const bool ln_bf16 = cfg.ln_probed && !fc2.probed_i8;
+        const bool fuse_ar_ln = !ln_bf16 && g.world == 2 && w.ln.q8_fed && w.ln.q8_rot &&
+                                w.ln.cq() && w.ln.cs() && (s.latent % w.ln.cg() == 0) &&
                                 rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0;
         if (fuse_ar_ln) ms.cfg.no_reduce = 1;
         Geom ge = gl;
@@ -727,7 +872,6 @@ struct NemoChonkMoe {
             mi.cfg.expert_ids = order;
             mw.hin = w.lat_h;
             moe.aux = true;
-            moe.tiled_dn = cfg.aux_tiled;
             moe.rpart = &moe_r;
             RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, mi, false, false));
             /* The router read in slot order: declared row s is the checkpoint's row order[s], so
@@ -769,12 +913,6 @@ struct NemoChonkMoe {
             RAD_ARCH_TRY(moe.declare_split_combine(b));
         }
 
-        /* Probe fc2 before declaring the latent norm so we know whether fc2 consumes the BF16
-         * plane (`w.ln.x`) or rotated int8 codes (`w.ln.cq`), and whether column sharding is valid
-         * (only quantized gemm_nt_q supports column-sliced inputs). */
-        if (!fc2.mapped)
-            RAD_ARCH_TRY(fc2.probe(b, nm, g, lat_out,
-                                   { nm.ckpt("%s.routed_expert_up_proj.weight", pre) }));
         const bool fc2_needs_x = fc2.reads_x && !(w.ln.q8_fed && fc2.probed_i8);
         fc2_write_x_ = fc2_needs_x;
 
@@ -835,7 +973,13 @@ struct NemoChonkMoe {
             } else {
                 Geom gn = g;
                 gn.eps = s.eps;
-                RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, w.ln, s.latent));
+                ln_act = w.ln;
+                if (ln_bf16) {
+                    gn.w_bf16 = true;
+                    ln_act = ActQ{};
+                    ln_act.x = w.ln.x;
+                }
+                RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, ln_act, s.latent));
             }
         }
         const bool sh_sh = mistrallarge5_shard_mlp(g, s.shared_ff);
@@ -845,13 +989,11 @@ struct NemoChonkMoe {
             fc2.a_full_k = s.latent;
             fc2.a_col_off = (int64_t)g.rank * lk;
             RAD_ARCH_TRY(fc2.declare(b, nm, g, lat_out, s.embd, lk, RAD_SHARD_COL, grp,
-                                     { nm.ckpt("%s.routed_expert_up_proj.weight", pre) }, w.ln,
-                                     w.out, 0, {}, fc2.a_col_off, fc2.a_col_off + lk));
+                                     { fc2_src }, w.ln, w.out, 0, {}, fc2.a_col_off,
+                                     fc2.a_col_off + lk));
         } else {
-            RAD_ARCH_TRY(fc2.declare(b, nm, g, lat_out, s.embd, s.latent,
-                                     RAD_SHARD_NONE, grp,
-                                     { nm.ckpt("%s.routed_expert_up_proj.weight", pre) }, w.ln,
-                                     w.out));
+            RAD_ARCH_TRY(fc2.declare(b, nm, g, lat_out, s.embd, s.latent, RAD_SHARD_NONE, grp,
+                                     { fc2_src }, w.ln, w.out));
         }
 
         /* ---- the shared expert over ffn_in (§4.4), and the combine/reduction (§4.5). */
@@ -907,33 +1049,9 @@ struct NemoChonkMoe {
         return RAD_OK;
     }
 
-    /* Local (aux split, the tiled order: rad_aux_tile in rad_runtime.h): once, ahead of the first
-     * pass, the aux card's down planes -- a 128 of K a piece: 64 bytes of codes, 4 of exponents --
-     * are rewritten the way its down GEMM was declared to read them. Returns the planes
-     * rewritten, or a negative status. */
-    int aux_tile(RadCtx* c) const {
-        if (tiled || cfg.aux_r <= 0 || !moe.aux || !moe.tiled_dn_on) return 0;
-        tiled = true;
-        int n = 0;
-        if (!moe.w_dn.empty()) {
-            const int rc = rad_aux_tile(c, moe.w_dn.data(), (int)moe.w_dn.size(), moe.dn_n,
-                                        moe.dn_k / 2, 64);
-            if (rc < 0) return rc;
-            n += rc;
-        }
-        if (!moe.w_dns.empty()) {
-            const int rc = rad_aux_tile(c, moe.w_dns.data(), (int)moe.w_dns.size(), moe.dn_n,
-                                        moe.dn_k / 32, 4);
-            if (rc < 0) return rc;
-            n += rc;
-        }
-        return n;
-    }
-
     /* Local (aux split, adaptive placement: rad_aux_adapt_* in rad_runtime.h): this layer's share
      * of a round. Each pair the core plans trades the two slots' expert planes (gate_up and down,
-     * codes and scales -- canonical MXFP4 on the rank's card; the core translates a plane the aux
-     * card holds in the tiled order) and the
+     * codes and scales -- canonical MXFP4 on both cards, so the bytes move as they are) and the
      * router's rows, which is what keeps "slots below the split on the aux card" true. `ids` is the
      * layer's slot order (checkpoint ids), updated with each pair, or null. Returns the exchanges
      * queued, or a negative status; nothing moves before rad_aux_adapt_commit. */
@@ -1012,7 +1130,7 @@ struct NemoChonkMoe {
                         brows(w.ln.cq(), T), brows(w.ln.cs(), T),
                         fc2_write_x_ ? brows(w.ln.x, T) : RAD_NONE);
         } else {
-            ln_nq.step(c, T, w_lnorm, w.lat.x, w.ln);
+            ln_nq.step(c, T, w_lnorm, w.lat.x, ln_act);
         }
     }
 

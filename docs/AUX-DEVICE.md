@@ -1,7 +1,10 @@
 # Aux device: a second card of another architecture (fork-only)
 
-This fork ([asf0/radiance-strix-egpu](https://github.com/asf0/radiance-strix-egpu)) tracks upstream
-[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance). Upstream radiance runs a model on
+This fork ([m-max/radiance-halo-egpu](https://github.com/m-max/radiance-halo-egpu)) tracks upstream
+[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance). It continues
+[asf0/radiance-strix-egpu](https://github.com/asf0/radiance-strix-egpu), which wrote the aux device
+and the Flash-Next split; the Mistral 5 Nano split, the adaptive placement and the work on several
+sessions were added here. Upstream radiance runs a model on
 one or more *ranks*, cards of the same family that split the model by tensor parallelism. This fork adds
 an **aux device**: a second card of a *different* architecture, with its own kernel library, beside the
 rank's card. The rank's card runs the model. The aux device runs some of its work on its own stream.
@@ -21,10 +24,10 @@ rank's card. The rank's card runs the model. The aux device runs some of its wor
 >    inside it.
 > 5. `halo_selftest` (now `r4d_selftest` run against libhalo) and the start-up fault rate below.
 
-> **Status of the 2.11.0 port (2026-12-20): run on an R9700 + 8060S with Mistral 5 Nano
-> (`mistrallarge5`).** Branch `aux-egpu-2.11` is the NemoChonk aux split merged onto upstream
-> 2.11.0, which serves the model itself. See "Mistral 5 Nano on upstream 2.11.0" below. The
-> Flash-Next (`qwen4exp`) path was not re-run on this branch.
+> **Status of the 2.12.1 port (2026-12-22): run on an R9700 + 8060S with Mistral 5 Nano
+> (`mistrallarge5`).** The host test suite passes and the measurements below are of this build.
+> The Flash-Next (`qwen4exp`) path builds and passes its host tests but has not been run on a GPU
+> since the 2.3.0 build; the list above still applies to it.
 
 The setup this was built for is a Strix Halo machine with an external GPU:
 
@@ -35,6 +38,8 @@ The setup this was built for is a Strix Halo machine with an external GPU:
 
 What runs on the aux device:
 
+- **Mistral 5 Nano (`mistrallarge5`)**: the routed experts are split, and the split follows the
+  traffic (adaptive placement). See the next section.
 - **Qwen3.8-Flash-Next (`qwen4exp`)**: the routed experts are split. The R9700 holds N experts per
   layer (`aux-split`, the hottest ones with `RADIANCE_AUX_PERM`). The 8060S runs the rest straight from
   pinned host memory. A 113 GiB model can then run with every weight resident on a 32 GB card plus the
@@ -46,20 +51,13 @@ Qwen3.8-27B runs on the R9700 alone. A dense feed-forward split onto the iGPU (`
 Everything else (attention, delta-net, shared experts, the head, MTP, KV cache) stays on the rank's
 card.
 
-## Mistral 5 Nano on upstream 2.11.0
+## Mistral 5 Nano
 
-Upstream 2.11.0 carries the `mistrallarge5` plugin, an int8 trunk and head (the IQ8R recipes) and
-fused MoE ops. It is not a superset of the constantix fork this split was first written on:
-
-- The `draft-vocab` plugin option and the draft sidecar are gone. The draft head is a weight of the
-  container (`mtp.draft_head.weight`, 2-bit), which `draft-coupling: on` needs.
-- The MTP weights are named `mtp.blk.72.*`. A container written by the constantix build serves on
-  2.11 only with `num-speculative-tokens: 0`, and an int8 trunk needs int8 MTP linears. Convert
-  again from Mistral's release.
-- `relu2_clamped` and `quant_act_fp8` lost their `live` operand; the fused
-  `relu2_clamped_quant_fp8` has `active_rows` instead.
-- Outputs are not bit-identical to the constantix build, on the R9700 alone as well: the kernels
-  changed upstream.
+NemoChonk-Nano-95B-A7B has 512 routed experts in each of its 28 MoE layers and routes a token to
+10 of them. The R9700 keeps `aux-split` experts a layer and runs the trunk, the attention, the
+router, the shared expert, the draft head and the KV cache. The 8060S runs the other experts from
+pinned host memory. A ready configuration and launch script are in
+[`examples/strix-egpu`](../examples/strix-egpu).
 
 Convert with the head recipe, from the repository root, on the host backend (about 15 minutes,
 59 GB written; `tools/tekken_to_hf.py` makes the tokenizer, see `docs/ARCHITECTURES.md`):
@@ -72,8 +70,7 @@ rad-convert <NemoChonk-Nano-95B-A7B-Preview release> -o nemochonk-nano-iq8r-head
     --cpu --kernels libref
 ```
 
-The model entry, beside the keys of "Configure" (`RADIANCE_AUX_PERM`, `RADIANCE_AUX_ADAPT=1` and
-`RADIANCE_AUX_TILED=1` in the environment, no `RADIANCE_PLUGIN_OPTIONS`):
+The model entry, beside the keys of "Configure" (`RADIANCE_AUX_ADAPT=1` in the environment):
 
 ```yaml
     model: /models/nemochonk-nano-iq8r-head.rad
@@ -81,7 +78,7 @@ The model entry, beside the keys of "Configure" (`RADIANCE_AUX_PERM`, `RADIANCE_
     placement: expert_tiered
     aux-device: 1
     aux-kernels: libhalo
-    aux-split: 166                  # 164 of 512 experts a layer on the R9700, the MTP head's beside them
+    aux-split: 190                  # rounded down to a multiple of 4: 188 of 512 experts a layer on the R9700
     vision-tower-placement: ram
     num-speculative-tokens: 4
     draft-coupling: on
@@ -93,24 +90,48 @@ How the split sits on upstream's code:
 - Without an aux device the layer is upstream's: the fused gate_up (`moe_gemm_q_relu2_fp8`), the
   shared routing-count table, `moe_scatter_inv`.
 - The aux arm and its partner on the rank's card keep plain routed planes (no route table, no
-  `inv`), the `w_tiled` operand of `moe_gemm_q` and the tagged MTP wire. The aux arm's gate_up is
-  `moe_gemm_q`, then `relu2_clamped_quant_fp8`, then the down `moe_gemm_q`, over the live rows
-  the pass reads; it binds no `active_rows` and zero-fills as before (`no_zero_tail` is the rank
-  card's).
-- `libhalo` has `relu2_clamped_quant_fp8_g32` (`halo_quant_act_fp8.hip`): the clamp and the MXFP8
-  quantiser on one pass, eight columns a lane at 16-byte input pitches, a flat grid over
-  (row, group). Its codes and scales are libref's to the bit. The bf16 plane between the two ops
-  is no longer declared on the aux arm. Measured against the two separate ops: 16.6 against
-  16.8 ms a decode step, 5.17K against 5.15K t/s prefill, inside the run-to-run noise.
+  `inv`) and the draft head takes routed planes of its own (a tagged wire), since its experts
+  stay on the rank's card. The aux arm's gate_up is `moe_gemm_q`, then
+  `relu2_clamped_quant_fp8`, then the down `moe_gemm_q`, over the live rows the pass reads.
+- The aux card's kernels are upstream's `libhalo` since 2.12, which serves NemoChonk on gfx1151
+  itself. The fork's own MXFP4 expert GEMM, its fused clamp and quantiser and the tiled expert
+  order of the 2.11 branch are gone: upstream's kernels measured 5-8% faster.
+- The shared expert is issued while the rank's card waits for the aux card's gather, not after it
+  (`MoeQ::aux_beside`). It reads nothing the routed arm writes. Worth 3-5% of prefill and 6% of
+  decode; `RADIANCE_AUX_SHARED_LATE=1` restores the old order. Same results, to the bit, with the
+  placement frozen.
 
-Measured on the R9700 + 8060S, cold start with adaptive placement, 4 x 262144 tokens, KV fp8:
+### Several sessions
 
-| | constantix build, native container | constantix build, IQ8R trunk | 2.11.0, IQ8R trunk + int8 head |
-|---|---|---|---|
-| best decode step | 26.7 ms | 22.0 ms | 16.6 ms |
-| decode, 500 tokens | 55-69 t/s | 68-81 t/s | 93-107 t/s |
-| prefill, 35K of documentation and code, sixth prompt | 3.39K t/s | 4.12K t/s | 5.17K t/s |
-| a 33.8K-token context, three facts asked | 13.8 s | 11.8 s | 9.3 s |
+The fork is tuned for four to six sessions that alternate prefill and decode (agents):
+
+- A decode step costs about 15 ms plus 1.3 ms a row (a row is a base token or a verified draft
+  token), so the total rate grows with the sessions: 117 t/s at one, 281 at four, 338 at six.
+- With `aux-split: 190` the R9700 serves about 85% of the routed rows. The 8060S then accounts for
+  about a tenth of a decode step at one session and a fifth at four, which bounds what any work on
+  the aux card can still gain at decode.
+- The adaptive placement's memory is long (`RADIANCE_AUX_ADAPT_HALF=3276800` selections), so the
+  sessions' prompts and replies share one placement instead of pulling it back and forth. A
+  separate placement memory for prefill and decode was tried and dropped: with alternating
+  sessions it moved experts at every change of phase.
+- Six sessions of 400,000 tokens fit: VRAM backs 1.02M tokens of fp8 KV (2.6 full sessions) and
+  idle sessions' context goes to host memory (`prefix-cache-mib`).
+
+Measured on the R9700 (OCuLink, 16 GT/s x4) + 8060S, 6 x 400000 tokens, KV fp8, IQ8R trunk and
+int8 head, adaptive placement, 4 draft tokens, `aux-split: 190`:
+
+| | 2.11.0 with the fork's kernels | 2.12.1 |
+|---|---|---|
+| prefill, four documents of 100-124K tokens | 5.0-6.3K t/s | 5.4-6.7K t/s |
+| decode, 1 session | 103-109 t/s | 113-117 t/s |
+| decode, 2 sessions | 158 t/s | 182-186 t/s |
+| decode, 4 sessions | 257-263 t/s | 281-282 t/s |
+| decode, 6 sessions | 320-325 t/s | 337-338 t/s |
+| a decode step at 1 / 6 sessions | 21.3 / 39.4 ms | 19.3 / 39.4 ms |
+
+Decode rates are tokens over the time spent in decode steps, in an agent loop of six turns of 300
+tokens a session. Outputs at temperature 0 repeat exactly only with the placement frozen
+(`RADIANCE_AUX_ADAPT=0`): two placements differ in the last bits.
 
 ## Build
 
@@ -251,44 +272,6 @@ quantiser to it. The rows the other card serves were a workgroup each to skip on
 gate_up GEMM's 28 ms at 4096 tokens). Same results; prefill went from 1.78K to 2.12K t/s on the
 static order. `RADIANCE_AUX_LIVE_ROWS=N` moves the threshold, `0` turns it off.
 
-### The tiled order (`RADIANCE_AUX_TILED=1`, `mistrallarge5`)
-
-The aux card reads its experts from memory it shares with the CPU, in the container's order: a row
-a weight column. NemoChonk-Nano's down projection is 768 rows of 2048 bytes, so the sixteen columns
-of a WMMA tile are sixteen cache lines exactly 2048 bytes apart -- one cache set, eight pages -- at
-every 128 of K. With `RADIANCE_AUX_TILED=1` the aux card's down planes are rewritten once, before
-the first pass, in the tiled order: sixteen rows interleaved a 128 of K at a time (64 bytes of codes,
-4 of exponents), so a tile's 128 is one contiguous kilobyte. The plugin asks for it
-(`rad_aux_tile`, about 15 ms a layer on sixteen threads), the down GEMM is declared with
-`w_tiled: 1`, and an adaptive exchange translates the plane on its way to and from the rank's card,
-where the container's order stays (about 1.35 ms an exchange, as before). Same results, bit for
-bit: the answers of a static server without it and of an adaptive one with it are the same
-characters.
-
-It is worth 20% of the aux card's down GEMM at a real-text prefill pass's share (8.5 to 6.8 ms for
-12000 rows of 370 experts), a third at half that share. The decode kernel reads the same bytes at
-other addresses, 17% slower on its own (151 to 177 us for 14 rows); a converged adaptive placement
-leaves the aux card so few rows that a decode step does not move (26.6 against 26.6 ms), an
-unadapted one loses 3%. The gate_up planes stay as they are: their rows are 384 bytes and gain
-nothing.
-
-### The aux card's expert GEMM on gfx1151
-
-What bounds `moe_gemm_mxfp4a8` at prefill heights on the 8060S is the number of distinct pages and
-cache sets a wave touches, not its arithmetic and not its bytes (`halo_moe_mxfp4.hip` has the
-measurements). A real-text pass hands the aux card about 12000 of its 40960 routed rows, over 310
-experts and 920 sixteen-row tiles, very unevenly (`RADIANCE_AUX_LIVE_LOG=1` prints it a pass;
-`HALO_PERF_ZIPF=8` deals the isolated bench the same way, and the bench's exponents are the
-checkpoint's 119..122, where no group takes the software fold). The kernel therefore holds a ROW
-of the tile in a lane -- the weights are the WMMA's A operand -- and four column tiles in a wave:
-one gather of the sixteen activation rows serves 64 columns, and a row's sums are stored 128
-contiguous bytes at a time. 9.7 + 10.3 ms a pass for the two projections became 7.0 + 6.8.
-
-Things that did not help, so they need not be tried again: more rows of a run a wave (the weights
-read once for two tiles), LDS as a staging area for the rows (slower than the gather it saves),
-loads issued a 64 of K ahead of their use, huge-page host memory for the planes, and a 128 of K
-split in smaller loads (a wave must compute at least eight WMMA steps between two waits).
-
 ## Environment variables
 
 All of these are fork-only. Defaults are what the fleet runs.
@@ -305,7 +288,7 @@ All of these are fork-only. Defaults are what the fleet runs.
 | `RADIANCE_AUX_ADAPT_VERBOSE` | unset | Logs, every 10 s, the rank card's share of routed rows a split layer and how many slots hold 90% of each layer's recent routing. |
 | `RADIANCE_AUX_SPLIT_LAYERS` | unset | `mistrallarge5`: the split a MoE layer (comma separated, multiples of 4, at most layers x `aux-split` in all). NemoChonk-Nano's first six MoE layers route far more widely than the rest (90% of the rows need about 300 slots there, 50-150 further on); a split that follows it evens the shares (83-95% everywhere instead of 63-98%) but measured no faster, generation being bound by the rank's card. |
 | `RADIANCE_AUX_LIVE_ROWS` | `256` | Tokens from which a pass issues the aux chain over its live rows only. `0` turns it off. |
-| `RADIANCE_AUX_TILED` | unset | `mistrallarge5`: `1` puts the aux card's down experts in the tiled order (above). Needs an aux kernel library whose `moe_gemm_q` takes `w_tiled` (libhalo). |
+| `RADIANCE_AUX_SHARED_LATE` | unset | `mistrallarge5`: `1` issues the shared expert after the wait for the aux card instead of in it. For comparison. |
 | `RADIANCE_AUX_LIVE_LOG` | unset | Logs, for every pass that reads its live count, what the aux card's GEMMs are handed: live rows, experts touched, sixteen-row tiles, the longest run. |
 | `RADIANCE_AUXPIPE_OFF` | unset | Turns off the pipelined prefill (two pieces per step, so the cards overlap). For debugging. |
 | `RADIANCE_AUXPIPE_NOQP` / `RADIANCE_AUXPIPE_NOPRE` | unset | Turn off per-piece attention, or the early projections, in the aux pipe. For debugging. |
@@ -345,7 +328,9 @@ and long corpora.
 - **A GPU memory fault at startup, about 1 start in 14.** It happens in `r4dchain_copy16` on device
   0, during the warm-up's 8192-token prompt. It is most likely the lane-1 DMA of the aux experts'
   output (`MoeQ::pass_aux`). Restarting fixes it. Not yet fixed.
-- Only `qwen4exp` (routed experts, with shared experts and rotated experts) has an aux path. Other models ignore `aux-device`.
+- Only `qwen4exp` and `mistrallarge5` have an aux path. Other models ignore `aux-device`.
+- `mistrallarge5`: the aux split is served at one rank, and a long prefill makes the other sessions
+  wait for its steps (up to 4096 tokens each).
 - The aux card serves a layer's experts the way the rank's card does since 2.9: one grouped GEMM
   per projection for each rate cohort. A layer with experts at mixed rates works with
   `aux-split: 0`. Under a split, each side's experts must keep each rate in one run of the expert
@@ -383,18 +368,6 @@ domain, because it never reads the rank's VRAM.
 
 ## Kernel checks
 
-The aux card's expert GEMM alone, as a split layer's pass deals it (rows, live rows, experts):
-
-```sh
-HALO_PERF_ZIPF=8 build/bin/halo_selftest kernels/libhalo.so --perfmxmoe 370 12000 12000 30   # a prefill pass's share
-build/bin/halo_selftest kernels/libhalo.so --perfmxmoe 360 50 14 200                        # a decode step's
-```
-
-`HALO_PERF_WTILED=1` hands it the experts in the tiled order, `HALO_PERF_PAD[_A|_Y|_W]=bytes` spaces
-the rows of the activation, output and weight planes, `HALO_PERF_E8M0=base,span` moves the exponent
-bytes (`122,8` reaches past 1, where every partial tile folds in software: three times slower, and
-not what the checkpoint holds), `HALO_PERF_HUGE=1` puts the planes in huge-page host memory.
-
 Upstream folded libhalo's selftest into `r4d_selftest` (`bin/halo_selftest` is a symlink to it). The
 fork's old `--moetp1 --perfmoeiqr` shape, Flash-Next's whole-expert gate_up as the aux card runs it,
 is now an environment choice:
@@ -403,7 +376,7 @@ is now an environment choice:
 R4D_PERF_IQR_SHAPE=flashtp1 build/bin/halo_selftest --perfmoeiqr 4096 20 320 5 0 8
 ```
 
-The fused clamp and quantiser of the aux arm, against libref (seven cases, to the bit):
+The clamp and quantiser the aux arm issues, against libref:
 
 ```sh
 build/bin/halo_selftest kernels/libhalo.so --case relu2_clamped_quant_fp8_g32
@@ -431,6 +404,10 @@ previous release as the base and conflicts on every file the fork's base changed
 T=$(git merge-tree --write-tree --merge-base=<the branch's upstream base> HEAD v2.11.0)
 git read-tree -m -u HEAD "$T"     # then resolve what merge-tree listed, and commit with both parents
 ```
+
+The 2.12.1 merge conflicted in `arch/common/rad_block_moe_q.h`, `arch/mistrallarge5/`,
+`core/engine_bringup.cpp`, `core/fleet/fleet.cpp` and four `libhalo` files; upstream's `libhalo`
+was taken there, since it now serves what the fork's kernels did.
 
 The 2.11.0 merge conflicted in `abi/rad_op_schemas.h`, `arch/common/rad_block_moe_q.h`,
 `arch/mistrallarge5/`, `core/engine.cpp`, `docs/OPS.md` and `tests/mistrallarge5_moe_test.cpp`;

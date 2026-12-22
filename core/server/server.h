@@ -306,6 +306,8 @@ struct ServerOptions {
     /* --lora-merge: the weights hold one combination at a time, so a request with no adapters
      * also goes through gen_lora_acquire (with none) and waits its turn for the base. */
     bool gen_lora_merge = false;
+    /* --edit-lora: the adapter every /v1/images/edits request runs with, alone. Empty: none. */
+    std::vector<std::pair<std::string, double>> gen_edit_loras;
 
     std::string api_key;
     bool        api_key_remote_only = false;   /* local: --api-key-remote-only */
@@ -646,7 +648,7 @@ private:
 
     /* Turn a parsed request into `n_choices` submitted engine requests. */
     int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                     const std::function<bool()>* gone = nullptr);
+                     const HttpRequest* http = nullptr);
     void  cancel_all(std::vector<Generation>& gens, bool count_disconnect);
     /* While `gens` run: once the client has left (499) or the server is stopping, every
      * generation is cancelled and retired, `n` queue places are released, and the answer is
