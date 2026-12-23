@@ -95,7 +95,8 @@ How the split sits on upstream's code:
   `relu2_clamped_quant_fp8`, then the down `moe_gemm_q`, over the live rows the pass reads.
 - The aux card's kernels are upstream's `libhalo` since 2.12, which serves NemoChonk on gfx1151
   itself. The fork's own MXFP4 expert GEMM, its fused clamp and quantiser and the tiled expert
-  order of the 2.11 branch are gone: upstream's kernels measured 5-8% faster.
+  order of the 2.11 branch are gone: upstream's kernels measured 7% faster in prefill and
+  up to 4 sessions of decode, and level at 6.
 - The shared expert is issued while the rank's card waits for the aux card's gather, not after it
   (`MoeQ::aux_beside`). It reads nothing the routed arm writes. Worth 3-5% of prefill and 6% of
   decode; `RADIANCE_AUX_SHARED_LATE=1` restores the old order. Same results, to the bit, with the
@@ -123,11 +124,15 @@ int8 head, adaptive placement, 4 draft tokens, `aux-split: 190`:
 | | 2.11.0 with the fork's kernels | 2.12.1 |
 |---|---|---|
 | prefill, four documents of 100-124K tokens | 5.0-6.3K t/s | 5.4-6.7K t/s |
-| decode, 1 session | 103-109 t/s | 113-117 t/s |
-| decode, 2 sessions | 158 t/s | 182-186 t/s |
-| decode, 4 sessions | 257-263 t/s | 281-282 t/s |
-| decode, 6 sessions | 320-325 t/s | 337-338 t/s |
-| a decode step at 1 / 6 sessions | 21.3 / 39.4 ms | 19.3 / 39.4 ms |
+| decode, 1 session | 106-109 t/s | 119-127 t/s |
+| decode, 2 sessions | 170-172 t/s | 176-178 t/s |
+| decode, 4 sessions | 257-267 t/s | 280-282 t/s |
+| decode, 6 sessions | 328-330 t/s | 327-330 t/s |
+| a decode step at 1 / 6 sessions | 21.0 / 38.4 ms | 19.6 / 39.4 ms |
+
+The two builds were measured in alternating passes, two each, with Mistral's sampling
+(temperature 1.0), so the draft acceptance and with it the decode rate vary by a few percent
+between passes.
 
 Decode rates are tokens over the time spent in decode steps, in an agent loop of six turns of 300
 tokens a session. Outputs at temperature 0 repeat exactly only with the placement frozen
